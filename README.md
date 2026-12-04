@@ -68,8 +68,9 @@ This creates `dist/asgen.exe` (Windows) or `dist/asgen` (Linux) - a single file 
 # usage 
 ```
 usage: asgen.py [-h] [--verbose] [--amazon-username AMAZON_USERNAME]
-                [--amazon-password AMAZON_PASSWORD] [--year YEAR]
-                [--statement-text FILE] [--output-dir DIR]
+                [--amazon-password AMAZON_PASSWORD]
+                [--amazon-otp-secret-key SECRET] [--amazon-account NAME]
+                [--year YEAR] [--statement-text FILE] [--output-dir DIR]
                 [--gnucash-book FILE] [--gnucash-account NAME] [--dry-run]
                 [--csv]
                 [filenames ...]
@@ -82,15 +83,23 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --verbose, -v
-  --amazon-username      Amazon username (repeatable, or set AMAZON_USERNAME env var)
-  --amazon-password      Amazon password (repeatable, or set AMAZON_PASSWORD env var)
-  --year YEAR            Year to fetch Amazon order history for
-  --statement-text FILE  Already-extracted statement text (repeatable); skips pdftotext
-  --output-dir DIR       Write generated CSV, error, and report files here
-  --gnucash-book FILE    Update descriptions in this GnuCash SQLite book
-  --gnucash-account NAME GnuCash account to search (default: Prime Visa 9999)
-  --dry-run              With --gnucash-book, report changes without writing
-  --csv                  In GnuCash mode, also write legacy CSV output
+  --amazon-username, -u AMAZON_USERNAME
+                        Amazon username (repeatable, or set AMAZON_USERNAME env var; cannot be mixed with AMAZON_* credentials)
+  --amazon-password, -p AMAZON_PASSWORD
+                        Amazon password (repeatable, or set AMAZON_PASSWORD env var; cannot be mixed with AMAZON_* credentials)
+  --amazon-otp-secret-key SECRET
+                        Amazon TOTP secret (repeatable, paired with usernames)
+  --amazon-account NAME
+                        Persisted Amazon session name (repeatable; required when using multiple accounts)
+  --year, -y YEAR       Year to fetch Amazon order history for
+  --statement-text FILE
+                        Already-extracted statement text (repeatable); skips pdftotext
+  --output-dir DIR      Write generated CSV, error, and report files here
+  --gnucash-book FILE   Update descriptions in this GnuCash SQLite book
+  --gnucash-account NAME
+                        GnuCash account to search (default: Prime Visa 9999)
+  --dry-run             With --gnucash-book, report changes without writing
+  --csv                 In GnuCash mode, also write legacy CSV output
 ```
 
 Multiple statement PDFs and multiple Chase transaction CSVs are supported. Each statement PDF produces its own output CSV. The year(s) needed for fetching Amazon order history are automatically extracted from the statement Opening/Closing Date (including both years for January statements that span two years). The `--year` flag overrides auto-detection.
@@ -105,18 +114,40 @@ Multiple statements and transaction files:
 python asgen.py --amazon-username user@email.com --amazon-password mypass statement-jan.pdf statement-feb.pdf chase-jan.csv chase-feb.csv
 ```
 
-Multiple Amazon accounts are supported by repeating the flags (each username paired with the corresponding password):
+Multiple Amazon accounts are supported by repeating the flags. Each username is paired with the corresponding password and account name; OTP secrets are optional but must stay aligned when supplied:
 ```
-python asgen.py --amazon-username user1@email.com --amazon-password pass1 --amazon-username user2@email.com --amazon-password pass2 statement.pdf chase.csv
+python asgen.py \
+  --amazon-username user1@email.com --amazon-password pass1 \
+  --amazon-account self \
+  --amazon-username user2@email.com --amazon-password pass2 \
+  --amazon-account spouse \
+  --amazon-otp-secret-key totp1 --amazon-otp-secret-key totp2 \
+  statement.pdf chase.csv
 ```
+Use an empty string for an account without an OTP secret, or omit `--amazon-otp-secret-key` entirely when no account uses one.
 
 Or use environment variables for a single account:
 ```
 export AMAZON_USERNAME=user@email.com
 export AMAZON_PASSWORD=mypass
 export AMAZON_OTP_SECRET_KEY=your-totp-secret   # optional, for 2FA accounts
+# export AMAZON_ACCOUNT=self                   # optional, defaults to "default"
 python asgen.py statement.pdf chase.csv
 ```
+
+For multiple accounts, use the suffixed variables. Account names are required:
+```
+export AMAZON_USERNAME_1=user1@email.com
+export AMAZON_PASSWORD_1=pass1
+export AMAZON_ACCOUNT_1=self
+export AMAZON_USERNAME_2=user2@email.com
+export AMAZON_PASSWORD_2=pass2
+export AMAZON_ACCOUNT_2=spouse
+export AMAZON_OTP_SECRET_KEY_2=totp2             # optional per account
+python asgen.py statement.pdf chase.csv
+```
+
+Do not mix CLI credentials with `AMAZON_*` credential variables in one run. Persisted sessions live under `~/.config/amazonorders/`: `cookies.json` for the default account and `accounts/<name>/cookies.json` for named accounts. If any requested account fails to sign in or fetch, the run exits nonzero without writing output.
 
 Use `--statement-text FILE` when you already have text extracted from a statement
 (repeatable). It bypasses `pdftotext` and writes generated files next to that file,
@@ -159,11 +190,13 @@ Pass `--csv` in GnuCash mode if you also want the legacy CSV output. Without
 python3 tests/run_golden.py
 ```
 
-The harness copies synthetic fixtures to a scratch directory, runs the CLI with
-`--statement-text`, diffs the generated CSV against `tests/expected/`, then runs GnuCash
-mode against a synthetic SQLite book. It verifies that descriptions are updated, splits
-are untouched, and a second run is a no-op. It needs no network, no Amazon credentials,
-and no real statement data. When `venv/` exists the harness uses its interpreter so the
+The harness first checks Amazon credential parsing, session reuse, authentication
+retry, and failure handling with fake sessions. It then copies synthetic fixtures
+to a scratch directory, runs the CLI with `--statement-text`, diffs the generated
+CSV against `tests/expected/`, and runs GnuCash mode against a synthetic SQLite
+book. It verifies that descriptions are updated, splits are untouched, and a second
+run is a no-op. It needs no network, no Amazon credentials, and no real statement
+data. When `venv/` exists the harness re-executes under its interpreter so the
 installed dependencies are available.
 
 # Reference/Links

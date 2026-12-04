@@ -14,7 +14,7 @@ python3 asgen.py --gnucash-book book.gnucash --dry-run --output-dir out/ stateme
 
 - **Python 3.12+ is required** — the CLI and `emit.py` use PEP 701 nested same-quote f-strings, and `main()` exits on older versions. The install scripts check this up front.
 - `pdftotext` (Xpdf or Poppler) must be on `PATH`.
-- The only test is `python3 tests/run_golden.py`: synthetic fixtures in `tests/fixtures/`, checked-in expected CSV in `tests/expected/`, plus a synthetic GnuCash SQLite book. It runs fully offline (no Amazon calls, no `pdftotext`) and uses `venv/bin/python3` when `venv/` exists. Also run `python3 -m py_compile asgen.py parse.py match.py emit.py gnucash.py`, `--help`, and a real statement run when changing matching or GnuCash matching. Do not claim tests pass without running them.
+- The only test is `python3 tests/run_golden.py`: offline Amazon auth checks with fake sessions, synthetic fixtures in `tests/fixtures/`, checked-in expected CSV in `tests/expected/`, plus a synthetic GnuCash SQLite book. It runs fully offline (no Amazon calls, no `pdftotext`) and re-executes under `venv/bin/python3` when `venv/` exists. Also run `python3 -m py_compile asgen.py parse.py match.py emit.py gnucash.py tests/run_golden.py`, `--help`, and a real statement run when changing matching or GnuCash matching. Do not claim tests pass without running them.
 - `-v` enables INFO, `-vv` enables DEBUG logging.
 
 ## Install and build traps
@@ -27,7 +27,7 @@ python3 asgen.py --gnucash-book book.gnucash --dry-run --output-dir out/ stateme
 ## Data flow
 
 1. `parse.collect_statement_files` globs `filenames`; `.pdf` inputs run `pdftotext -table -enc UTF-8 <file>`, which writes `<file>.txt` beside the PDF. `--statement-text FILE` (repeatable) reads already-extracted text instead, so the golden test needs no PDF or `pdftotext`. `parse.load_csvs` classifies other files by header: `payments` = History Reporter orders, `item url` = History Reporter items, `Post Date` = Chase transactions.
-2. Amazon fetching runs only when no History Reporter CSV was seen. Years come from the statement's `Opening/Closing Date` (both years for a January statement); `--year` overrides. Repeated `--amazon-username`/`--amazon-password` pairs are zipped and must be equal length, or fetching is skipped.
+2. Amazon fetching runs only when no History Reporter CSV was seen. Years come from the statement's `Opening/Closing Date` (both years for a January statement); `--year` overrides. Credentials come from repeated CLI flags or `AMAZON_*` environment variables, never both. Multiple CLI accounts require aligned `--amazon-account` names; multiple environment accounts require `AMAZON_ACCOUNT_N` and use `AMAZON_*_N` suffixes. One persisted `AmazonSession` is created per account and reused across years. Any requested account's auth/fetch failure aborts before output.
 3. `parse.parse_statement` filters statement text by regex; `match.find_transaction` matches each `Order Number` row to a Chase transaction by Amazon locator (`AMZN*XXXX`) first, then by transaction date + amount. `match.build_indexes` owns the Chase lookup tables and negates `Amount` on read.
 4. Default mode calls `emit.write_statements`, writing beside each statement (PDF or `--statement-text` file) as `<basename>-Prime Visa-out.csv`; unmatched items go to `<basename>-Prime Visa-error.txt`. The `Account` value is hardcoded to `Prime Visa`. `--output-dir` redirects generated files.
 5. With `--gnucash-book`, `gnucash.enrich_statements` builds locator and post-date+amount indexes from the `Prime Visa 9999` account, then updates only `transactions.description` for matched rows. It creates a timestamped backup, stages SQLite writes in a local temp file, and copies the staged book back only after a successful commit. Unmatched/ambiguous/conflict rows go to `<basename>-gnucash-description-updates.txt`.
@@ -35,6 +35,9 @@ python3 asgen.py --gnucash-book book.gnucash --dry-run --output-dir out/ stateme
 ## Editing gotchas
 
 - Chase CSV `Amount` is negated on read to match the positive PDF `Withdrawal`. Keep the two signs consistent when touching matching.
+- `AmazonSession` gives `AMAZON_USERNAME`/`AMAZON_PASSWORD` environment values precedence over constructor arguments. Keep CLI and environment credentials mutually exclusive instead of relying on argument precedence.
+- Bind an account's persisted cookie jar by constructing the session with `AmazonSession.CONFIG_CLASS(data={'account': name})`; calling `config.set_account()` after construction is too late because the cookie jar has already been loaded.
+- Keep the one-time `AmazonOrdersAuthRedirectError` re-login-and-retry path, but still fail the run if the retry fails. Do not write CSV or GnuCash output after any requested Amazon account fails.
 - A missing `pdftotext` binary crashes at the `subprocess.run` call; a run that yields no `.txt` is swallowed by the later `except FileNotFoundError`. Bad PDFs can silently produce no years and no output.
 - Parsing assumes the Chase Prime Visa layout: `MM/DD` dates, 2-digit years interpreted as 20xx, and a literal `Order Number`. Re-run against a real statement after regex edits.
 - Preserve the stderr messages and `*-error.txt` reporting for unmatched orders/transactions when refactoring.

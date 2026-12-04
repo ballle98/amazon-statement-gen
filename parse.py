@@ -20,6 +20,33 @@ WITHDRAW_PATTERN = r'(-?\d*\.\d\d)'
 ORDER_PATTERN = r'\s*Order Number\s+(\S+-\d+-\d+)'
 
 
+class PdfExtractionError(RuntimeError):
+    """Raised when pdftotext cannot convert a statement PDF."""
+
+
+def _extract_pdf_text(filename):
+    """Convert a PDF to text beside it and return the text path.
+
+    Prefer pdftotext's -table mode for the Chase statement layout. Poppler 26
+    removed -table, so fall back to -layout, which this parser also handles.
+    """
+    generated = f"{os.path.splitext(filename)[0]}.txt"
+    failures = []
+    for mode in ('-table', '-layout'):
+        try:
+            result = subprocess.run(
+                ["pdftotext", mode, "-enc", "UTF-8", filename], check=False)
+        except FileNotFoundError:
+            raise PdfExtractionError(
+                'pdftotext not found; install poppler-utils or Xpdf and put '
+                'pdftotext on PATH') from None
+        if result.returncode == 0 and os.path.exists(generated):
+            return generated
+        failures.append(f"{mode} exited {result.returncode}")
+    raise PdfExtractionError(
+        f"pdftotext could not read {filename} ({'; '.join(failures)})")
+
+
 def collect_statement_files(filenames, statement_texts, output_dir=None):
     """Return (text filename, output basename) pairs for every statement.
 

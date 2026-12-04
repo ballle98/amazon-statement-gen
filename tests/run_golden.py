@@ -6,15 +6,20 @@ generated CSV with the checked-in expected CSV, then verifies that GnuCash
 mode updates only transaction descriptions. No pdftotext or Amazon calls.
 """
 
+import contextlib
 import csv
 import difflib
+import io
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+from collections import defaultdict
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 TESTS = Path(__file__).resolve().parent
@@ -35,6 +40,89 @@ TRANSACTIONS = (
     ("33333333333333333333333333333333", "2026-01-16 10:59:00",
      "AMZN*XY98ZW7", 751),
 )
+
+
+class FakeAmazonConfig:
+    def __init__(self, data=None):
+        self.data = dict(data or {})
+        self.account = self.data.get("account", "default")
+
+
+class FakeAmazonSession:
+    CONFIG_CLASS = FakeAmazonConfig
+    instances = []
+    login_error = None
+
+    def __init__(self, username=None, password=None, otp_secret_key=None,
+                 config=None):
+        self.username = username
+        self.password = password
+        self.otp_secret_key = otp_secret_key
+        self.config = config or FakeAmazonConfig()
+        self.login_count = 0
+        FakeAmazonSession.instances.append(self)
+
+    def login(self):
+        self.login_count += 1
+        if FakeAmazonSession.login_error:
+            raise FakeAmazonSession.login_error
+
+
+class FakeAmazonItem:
+    def __init__(self, title, quantity, price):
+        self.title = title
+        self.quantity = quantity
+        self.price = price
+
+
+class FakeAmazonOrder:
+    def __init__(self, order_number, items):
+        self.order_number = order_number
+        self.items = items
+
+
+class FakeAmazonOrders:
+    instances = []
+    responses = {}
+    errors = {}
+
+    def __init__(self, amazon_session):
+        self.amazon_session = amazon_session
+        self.calls = []
+        FakeAmazonOrders.instances.append(self)
+
+    def get_orders(self, year, full_details):
+        self.calls.append((year, full_details))
+        errors = FakeAmazonOrders.errors.get(year, [])
+        if errors:
+            raise errors.pop(0)
+        return FakeAmazonOrders.responses.get(year, [])
+
+
+def reset_amazon_fakes():
+    FakeAmazonSession.instances.clear()
+    FakeAmazonSession.login_error = None
+    FakeAmazonOrders.instances.clear()
+    FakeAmazonOrders.responses = {}
+    FakeAmazonOrders.errors = {}
+
+
+def ensure_venv():
+    """Re-exec under venv when available so in-process imports see dependencies."""
+    if os.environ.get("ASGEN_GOLDEN_VENV") == "1":
+        return
+    venv_python = (ROOT / "venv/Scripts/python.exe" if os.name == "nt"
+                   else ROOT / "venv/bin/python3")
+    if not venv_python.is_file():
+        return
+    if Path(sys.prefix).resolve() == (ROOT / "venv").resolve():
+        return
+
+    env = os.environ.copy()
+    env["ASGEN_GOLDEN_VENV"] = "1"
+    os.execve(str(venv_python),
+              [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]],
+              env)
 
 
 def run(command, workdir):
@@ -180,7 +268,248 @@ def check_gnucash(interpreter, workdir):
     return 0
 
 
+def check_amazon_auth():
+    sys.path.insert(0, str(ROOT))
+    try:
+        import asgen
+        from amazonorders.exception import (
+            AmazonOrdersAuthRedirectError,
+            AmazonOrdersError,
+        )
+    except ImportError as exc:
+        sys.stderr.write(f"amazon auth checks skipped: {exc}\n")
+        return 0
+
+    def check(condition, message):
+        if not condition:
+            raise AssertionError(message)
+
+    def expect_credential_error(call):
+        try:
+            call()
+        except asgen.CredentialError:
+            return
+        raise AssertionError("expected CredentialError")
+
+    def amazon_args(**overrides):
+        values = {
+            "amazon_username": [],
+            "amazon_password": [],
+            "amazon_otp_secret_key": [],
+            "amazon_account": [],
+            "year": None,
+            "gnucash_book": None,
+        }
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def run_fetch(args, years, environ=None):
+        orders = {}
+        order_items = defaultdict(list)
+        with patch.dict(os.environ, environ or {}, clear=True):
+            with patch.object(asgen, "AmazonSession", FakeAmazonSession), \
+                    patch.object(asgen, "AmazonOrders", FakeAmazonOrders):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    result = asgen.fetch_orders(
+                        years, args, orders, order_items)
+        return result, orders, order_items
+
+    try:
+        credentials = asgen.normalize_credentials(amazon_args(), {
+            "AMAZON_USERNAME": "user@example.com",
+            "AMAZON_PASSWORD": "secret",
+            "AMAZON_OTP_SECRET_KEY": "otp",
+        })
+        check(len(credentials) == 1, "legacy environment account count")
+        check(credentials[0].username == "user@example.com",
+              "legacy environment username")
+        check(credentials[0].account == "default",
+              "legacy environment account")
+        check(credentials[0].otp_secret_key == "otp",
+              "legacy environment OTP")
+
+        credentials = asgen.normalize_credentials(amazon_args(), {
+            "AMAZON_USERNAME_1": "user1@example.com",
+            "AMAZON_PASSWORD_1": "pass1",
+            "AMAZON_ACCOUNT_1": "one",
+            "AMAZON_USERNAME_2": "user2@example.com",
+            "AMAZON_PASSWORD_2": "pass2",
+            "AMAZON_ACCOUNT_2": "two",
+            "AMAZON_OTP_SECRET_KEY_2": "otp2",
+        })
+        check(len(credentials) == 2, "suffixed environment account count")
+        check([credential.account for credential in credentials] == ["one", "two"],
+              "suffixed environment account names")
+        check(credentials[0].otp_secret_key is None,
+              "suffixed environment missing OTP")
+        check(credentials[1].otp_secret_key == "otp2",
+              "suffixed environment OTP")
+
+        credentials = asgen.normalize_credentials(amazon_args(
+            amazon_username=["user1@example.com", "user2@example.com"],
+            amazon_password=["pass1", "pass2"],
+            amazon_account=["one", "two"],
+            amazon_otp_secret_key=["", "otp2"],
+        ), {})
+        check(credentials[0].otp_secret_key is None,
+              "CLI empty OTP placeholder")
+        check(credentials[1].otp_secret_key == "otp2", "CLI OTP value")
+
+        expect_credential_error(lambda: asgen.normalize_credentials(
+            amazon_args(), {
+                "AMAZON_USERNAME": "user@example.com",
+                "AMAZON_PASSWORD": "secret",
+                "AMAZON_USERNAME_1": "user1@example.com",
+                "AMAZON_PASSWORD_1": "pass1",
+                "AMAZON_ACCOUNT_1": "one",
+            }))
+        expect_credential_error(lambda: asgen.normalize_credentials(
+            amazon_args(amazon_username=["user@example.com"],
+                        amazon_password=["secret"]), {
+                "AMAZON_USERNAME": "env@example.com",
+                "AMAZON_PASSWORD": "env-secret",
+            }))
+        expect_credential_error(lambda: asgen.normalize_credentials(
+            amazon_args(amazon_username=["user@example.com"]), {}))
+        expect_credential_error(lambda: asgen.normalize_credentials(
+            amazon_args(
+                amazon_username=["user1@example.com", "user2@example.com"],
+                amazon_password=["pass1", "pass2"],
+            ), {}))
+        expect_credential_error(lambda: asgen.normalize_credentials(
+            amazon_args(
+                amazon_username=["user1@example.com", "user2@example.com"],
+                amazon_password=["pass1", "pass2"],
+                amazon_account=["same", "same"],
+            ), {}))
+        expect_credential_error(lambda: asgen.normalize_credentials(
+            amazon_args(), {
+                "AMAZON_USERNAME_1": "user1@example.com",
+                "AMAZON_PASSWORD_1": "pass1",
+                "AMAZON_ACCOUNT_1": "one",
+                "AMAZON_USERNAME_3": "user3@example.com",
+                "AMAZON_PASSWORD_3": "pass3",
+                "AMAZON_ACCOUNT_3": "three",
+            }))
+        expect_credential_error(lambda: asgen.normalize_credentials(
+            amazon_args(), {
+                "AMAZON_USERNAME_1": "user1@example.com",
+                "AMAZON_PASSWORD_1": "pass1",
+                "AMAZON_USERNAME_2": "user2@example.com",
+                "AMAZON_PASSWORD_2": "pass2",
+            }))
+
+        reset_amazon_fakes()
+        FakeAmazonOrders.responses = {
+            2025: [FakeAmazonOrder("111-2223334", [
+                FakeAmazonItem("Widget", 2, 1.5)])],
+            2026: [],
+        }
+        args = amazon_args(
+            amazon_username=["user@example.com"],
+            amazon_password=["secret"],
+        )
+        result, orders, order_items = run_fetch(args, [2025, 2026])
+        check(result, "single-account fetch result")
+        check(len(FakeAmazonSession.instances) == 1,
+              "single-account session count")
+        check(FakeAmazonSession.instances[0].login_count == 1,
+              "single-account login count")
+        check(len(FakeAmazonOrders.instances) == 1,
+              "single-account orders count")
+        check([call[0] for call in FakeAmazonOrders.instances[0].calls] ==
+              [2025, 2026], "single-account year calls")
+        check(orders["111-2223334"]["items"] == "Widget",
+              "single-account order merge")
+
+        reset_amazon_fakes()
+        FakeAmazonOrders.responses = {2026: []}
+        args = amazon_args(
+            amazon_username=["user1@example.com", "user2@example.com"],
+            amazon_password=["pass1", "pass2"],
+            amazon_account=["one", "two"],
+            amazon_otp_secret_key=["", "otp2"],
+        )
+        result, _, _ = run_fetch(args, [2026])
+        check(result, "multi-account fetch result")
+        check(len(FakeAmazonSession.instances) == 2,
+              "multi-account session count")
+        check([session.config.account for session
+               in FakeAmazonSession.instances] == ["one", "two"],
+              "multi-account session names")
+        check([session.otp_secret_key for session
+               in FakeAmazonSession.instances] == [None, "otp2"],
+              "multi-account OTP values")
+
+        reset_amazon_fakes()
+        FakeAmazonOrders.errors = {
+            2026: [AmazonOrdersAuthRedirectError("expired")],
+        }
+        FakeAmazonOrders.responses = {2026: []}
+        args = amazon_args(
+            amazon_username=["user@example.com"],
+            amazon_password=["secret"],
+        )
+        result, _, _ = run_fetch(args, [2026])
+        check(result, "auth redirect retry result")
+        check(FakeAmazonSession.instances[0].login_count == 2,
+              "auth redirect retry login count")
+        check(len(FakeAmazonOrders.instances[0].calls) == 2,
+              "auth redirect retry fetch count")
+
+        reset_amazon_fakes()
+        FakeAmazonOrders.errors = {
+            2026: [
+                AmazonOrdersAuthRedirectError("expired"),
+                AmazonOrdersAuthRedirectError("still expired"),
+            ],
+        }
+        result, _, _ = run_fetch(
+            amazon_args(amazon_username=["user@example.com"],
+                        amazon_password=["secret"]), [2026])
+        check(not result, "repeated auth redirect result")
+        check(FakeAmazonSession.instances[0].login_count == 2,
+              "repeated auth redirect login count")
+
+        reset_amazon_fakes()
+        FakeAmazonSession.login_error = AmazonOrdersError("sign-in failed")
+        result, orders, _ = run_fetch(
+            amazon_args(amazon_username=["user@example.com"],
+                        amazon_password=["secret"]), [2026])
+        check(not result, "login failure result")
+        check(orders == {}, "login failure order merge")
+
+        reset_amazon_fakes()
+        FakeAmazonOrders.errors = {2026: [AmazonOrdersError("fetch failed")]}
+        result, orders, _ = run_fetch(
+            amazon_args(amazon_username=["user@example.com"],
+                        amazon_password=["secret"]), [2026])
+        check(not result, "fetch failure result")
+        check(orders == {}, "fetch failure order merge")
+
+        reset_amazon_fakes()
+        result, _, _ = run_fetch(
+            amazon_args(gnucash_book="book.gnucash"), [2026], {})
+        check(not result, "GnuCash mode requires credentials")
+
+        reset_amazon_fakes()
+        result, _, _ = run_fetch(amazon_args(), [2026], {})
+        check(result, "CSV mode without credentials should continue")
+    except AssertionError as exc:
+        sys.stderr.write(f"amazon auth check failed: {exc}\n")
+        return 1
+
+    print("amazon auth OK: credentials, sessions, retries, and failures")
+    return 0
+
+
 def main():
+    ensure_venv()
+
+    status = check_amazon_auth()
+    if status != 0:
+        return status
+
     with tempfile.TemporaryDirectory() as tmp:
         workdir = Path(tmp)
         for name in INPUTS:
