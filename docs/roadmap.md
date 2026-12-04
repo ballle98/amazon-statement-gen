@@ -31,9 +31,9 @@ Completed:
 3. Split the script into parse, match, and emit modules without changing behavior.
 4. Spike updating one existing GnuCash transaction description through SQLite.
 5. Enrich descriptions for all matched rows, with `--dry-run` and backup/rollback.
+6. Modernize Amazon auth (persisted sessions, per-account, explicit failure).
 
 Planned:
-6. Modernize Amazon auth (persisted sessions, per-account, explicit failure).
 7. Decommission History Reporter CSV input and the CSV output emitter.
 
 Deletion rule: keep the CSV emitter behind `--csv` for one full statement cycle after the GnuCash Description path is verified, then remove it.

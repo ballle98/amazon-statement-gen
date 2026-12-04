@@ -22,15 +22,21 @@ https://chrome.google.com/webstore/detail/amazon-order-history-repo/mgkilgclilaj
 @deffield    updated: Updated
 '''
 
-import sys
-import logging
 import argparse
+import logging
 import os
+import re
+import sys
 
 from collections import defaultdict
+from dataclasses import dataclass
 
-from amazonorders.session import AmazonSession
+from amazonorders.exception import (
+    AmazonOrdersAuthRedirectError,
+    AmazonOrdersError,
+)
 from amazonorders.orders import AmazonOrders
+from amazonorders.session import AmazonSession
 
 import emit
 import gnucash
@@ -38,51 +44,301 @@ import match
 import parse
 
 
-def fetch_orders(usernames, passwords, years, args, orders, order_items):
+ACCOUNT_NAME_RE = re.compile(r'^[a-z0-9_-]+$')
+CREDENTIAL_ENV_RE = re.compile(
+    r'^AMAZON_(USERNAME|PASSWORD|OTP_SECRET_KEY|ACCOUNT)(?:_(\d+))?$')
+
+
+class CredentialError(ValueError):
+    """Raised when Amazon credentials cannot be normalized."""
+
+
+@dataclass(frozen=True)
+class AmazonCredentials:
+    username: str
+    password: str
+    otp_secret_key: str | None
+    account: str
+
+
+def _account_name(value, label):
+    account = (value or '').strip().lower()
+    if not account:
+        raise CredentialError(f'{label} requires an Amazon account name')
+    if not ACCOUNT_NAME_RE.fullmatch(account):
+        raise CredentialError(
+            f'Amazon account name {account!r} must contain only lowercase '
+            "letters, digits, '-' and '_'")
+    return account
+
+
+def _credential_environment(environ):
+    legacy = {}
+    indexed = defaultdict(dict)
+
+    for key, value in environ.items():
+        match = CREDENTIAL_ENV_RE.match(key)
+        if not match:
+            continue
+
+        field, suffix = match.groups()
+        if suffix is None:
+            legacy[field] = value
+            continue
+
+        index = int(suffix)
+        if index < 1 or str(index) != suffix:
+            raise CredentialError(
+                f'{key} must use a positive, canonical suffix such as _1')
+        indexed[index][field] = value
+
+    return legacy, dict(indexed)
+
+
+def _ensure_unique_accounts(credentials):
+    seen = set()
+    for credential in credentials:
+        if credential.account in seen:
+            raise CredentialError(
+                f'duplicate Amazon account name {credential.account!r}')
+        seen.add(credential.account)
+
+
+def _normalize_cli_credentials(args):
+    usernames = list(args.amazon_username or [])
+    passwords = list(args.amazon_password or [])
+    otp_secrets = list(args.amazon_otp_secret_key or [])
+    accounts = list(args.amazon_account or [])
+
+    if not usernames and not passwords:
+        if otp_secrets or accounts:
+            raise CredentialError(
+                '--amazon-otp-secret-key and --amazon-account require '
+                '--amazon-username and --amazon-password')
+        return []
+
+    if not usernames or not passwords:
+        raise CredentialError(
+            'both --amazon-username and --amazon-password are required')
+    if len(usernames) != len(passwords):
+        raise CredentialError(
+            'number of --amazon-username and --amazon-password arguments '
+            'must match')
+    if otp_secrets and len(otp_secrets) != len(usernames):
+        raise CredentialError(
+            'number of --amazon-otp-secret-key and --amazon-username '
+            'arguments must match')
+    if accounts and len(accounts) != len(usernames):
+        raise CredentialError(
+            'number of --amazon-account and --amazon-username arguments '
+            'must match')
+
+    if len(usernames) > 1 and not accounts:
+        raise CredentialError(
+            '--amazon-account is required when multiple Amazon credential '
+            'pairs are supplied')
+    if not accounts:
+        accounts = ['default']
+
+    credentials = []
+    for index, (username, password, account) in enumerate(
+            zip(usernames, passwords, accounts), start=1):
+        username = (username or '').strip()
+        password = password or ''
+        if not username or not password:
+            raise CredentialError(
+                f'Amazon credential pair {index} needs a non-empty username '
+                'and password')
+
+        otp_secret = (otp_secrets[index - 1].strip()
+                      if otp_secrets and otp_secrets[index - 1] else None)
+        credentials.append(AmazonCredentials(
+            username=username,
+            password=password,
+            otp_secret_key=otp_secret or None,
+            account=_account_name(account, f'Amazon credential pair {index}'),
+        ))
+
+    _ensure_unique_accounts(credentials)
+    return credentials
+
+
+def _normalize_environment_credentials(legacy, indexed):
+    if legacy and indexed:
+        raise CredentialError(
+            'use either unsuffixed AMAZON_* credentials or suffixed '
+            'AMAZON_*_N credentials, not both')
+
+    if indexed:
+        indices = sorted(indexed)
+        expected = list(range(1, len(indices) + 1))
+        if indices != expected:
+            missing = sorted(set(expected) - set(indices))
+            suffixes = ', '.join(f'_{index}' for index in missing)
+            raise CredentialError(
+                'suffixed AMAZON_* credentials must be contiguous from _1; '
+                f'missing {suffixes}')
+
+        multiple = len(indices) > 1
+        credentials = []
+        for index in indices:
+            values = indexed[index]
+            username = (values.get('USERNAME') or '').strip()
+            password = values.get('PASSWORD') or ''
+            if not username or not password:
+                raise CredentialError(
+                    f'AMAZON_USERNAME_{index} and AMAZON_PASSWORD_{index} '
+                    'must both be set')
+
+            account = (values.get('ACCOUNT') or '').strip()
+            if multiple and not account:
+                raise CredentialError(
+                    f'AMAZON_ACCOUNT_{index} is required when multiple '
+                    'Amazon accounts are configured')
+            otp_secret = (values.get('OTP_SECRET_KEY') or '').strip() or None
+            credentials.append(AmazonCredentials(
+                username=username,
+                password=password,
+                otp_secret_key=otp_secret,
+                account=_account_name(
+                    account or 'default', f'AMAZON_ACCOUNT_{index}'),
+            ))
+
+        _ensure_unique_accounts(credentials)
+        return credentials
+
+    if not legacy:
+        return []
+
+    username = (legacy.get('USERNAME') or '').strip()
+    password = legacy.get('PASSWORD') or ''
+    if not username or not password:
+        raise CredentialError(
+            'AMAZON_USERNAME and AMAZON_PASSWORD must both be set')
+
+    return [AmazonCredentials(
+        username=username,
+        password=password,
+        otp_secret_key=(legacy.get('OTP_SECRET_KEY') or '').strip() or None,
+        account=_account_name(legacy.get('ACCOUNT') or 'default',
+                              'AMAZON_ACCOUNT'),
+    )]
+
+
+def normalize_credentials(args, environ=None):
+    """Return a normalized list of AmazonCredentials for this run."""
+    environ = os.environ if environ is None else environ
+    legacy, indexed = _credential_environment(environ)
+    environment_present = bool(legacy or indexed)
+    cli_present = any((
+        args.amazon_username,
+        args.amazon_password,
+        args.amazon_otp_secret_key,
+        args.amazon_account,
+    ))
+
+    if cli_present and environment_present:
+        raise CredentialError(
+            'Amazon credentials cannot be supplied both on the command line '
+            'and through AMAZON_* environment variables')
+    if cli_present:
+        return _normalize_cli_credentials(args)
+    return _normalize_environment_credentials(legacy, indexed)
+
+
+def _get_orders(amazon_orders, amazon_session, year, credentials):
+    try:
+        return amazon_orders.get_orders(year=year, full_details=True)
+    except AmazonOrdersAuthRedirectError:
+        logging.warning(
+            'Amazon session for account %s (%s) needs a new sign-in; '
+            'retrying year %d once',
+            credentials.account, credentials.username, year)
+        amazon_session.login()
+        return amazon_orders.get_orders(year=year, full_details=True)
+
+
+def fetch_orders(years, args, orders, order_items):
     """Fetch Amazon order history into the orders and order_items collections."""
-    if not usernames and os.environ.get('AMAZON_USERNAME'):
-        usernames = [os.environ['AMAZON_USERNAME']]
-        passwords = [os.environ.get('AMAZON_PASSWORD', '')]
-    if usernames and passwords:
-        if len(usernames) != len(passwords):
-            sys.stderr.write("Error - number of --amazon-username and "
-                             "--amazon-password arguments must match\n")
-        else:
-            years_to_fetch = [args.year] if args.year else sorted(years)
-            if not years_to_fetch:
-                logging.warning("No year specified and no years found in statements")
-            for year in years_to_fetch:
-                for username, password in zip(usernames, passwords):
-                    logging.info("Fetching orders from Amazon for %s year %d",
-                                 username, year)
-                    amazon_session = AmazonSession(
-                        username, password,
-                        otp_secret_key=os.environ.get('AMAZON_OTP_SECRET_KEY'))
-                    amazon_session.login()
-                    amazon_orders = AmazonOrders(amazon_session)
-                    fetched_orders = amazon_orders.get_orders(
-                        year=year, full_details=True)
-                    logging.info("Successfully fetched %d orders for %s year %d",
-                                 len(fetched_orders), username, year)
-                    for order in fetched_orders:
-                        order_id = order.order_number
-                        item_titles = [item.title for item in order.items
-                                       if item.title]
-                        orders[order_id] = {'items': ', '.join(item_titles)}
-                        for item in order.items:
-                            order_items[order_id].append({
-                                'order id': order_id,
-                                'Title': item.title or '',
-                                'Quantity': str(item.quantity)
-                                    if item.quantity else '1',
-                                'Item Total': f'${item.price:.2f}'
-                                    if item.price else '$0.00',
-                                'Category': '',
-                            })
-    else:
-        logging.warning("No orders report found and no Amazon credentials provided. "
-                        "Use --amazon-username/--amazon-password or set "
-                        "AMAZON_USERNAME/AMAZON_PASSWORD environment variables.")
+    try:
+        credentials = normalize_credentials(args)
+    except CredentialError as exc:
+        sys.stderr.write(f'Error - {exc}\n')
+        return False
+
+    if not credentials:
+        if getattr(args, 'gnucash_book', None):
+            sys.stderr.write(
+                'Error - no orders report found and no Amazon credentials '
+                'provided; GnuCash mode needs Amazon order data\n')
+            return False
+        logging.warning(
+            "No orders report found and no Amazon credentials provided. "
+            "Use --amazon-username/--amazon-password or set "
+            "AMAZON_USERNAME/AMAZON_PASSWORD environment variables.")
+        return True
+
+    years_to_fetch = [args.year] if args.year else sorted(years)
+    if not years_to_fetch:
+        logging.warning("No year specified and no years found in statements")
+        return True
+
+    failed = False
+    for credentials_item in credentials:
+        try:
+            config = AmazonSession.CONFIG_CLASS(
+                data={'account': credentials_item.account})
+            amazon_session = AmazonSession(
+                credentials_item.username,
+                credentials_item.password,
+                config=config,
+                otp_secret_key=credentials_item.otp_secret_key,
+            )
+            amazon_session.login()
+            amazon_orders = AmazonOrders(amazon_session)
+        except AmazonOrdersError as exc:
+            failed = True
+            logging.error(
+                'Amazon sign-in failed for account %s (%s): %s',
+                credentials_item.account, credentials_item.username, exc)
+            continue
+
+        for year in years_to_fetch:
+            logging.info(
+                'Fetching orders from Amazon for account %s (%s) year %d',
+                credentials_item.account, credentials_item.username, year)
+            try:
+                fetched_orders = _get_orders(
+                    amazon_orders, amazon_session, year, credentials_item)
+            except AmazonOrdersError as exc:
+                failed = True
+                logging.error(
+                    'Amazon order fetch failed for account %s (%s) year %d: %s',
+                    credentials_item.account, credentials_item.username,
+                    year, exc)
+                continue
+
+            logging.info(
+                'Successfully fetched %d orders for account %s (%s) year %d',
+                len(fetched_orders), credentials_item.account,
+                credentials_item.username, year)
+            for order in fetched_orders:
+                order_id = order.order_number
+                item_titles = [item.title for item in order.items
+                               if item.title]
+                orders[order_id] = {'items': ', '.join(item_titles)}
+                for item in order.items:
+                    order_items[order_id].append({
+                        'order id': order_id,
+                        'Title': item.title or '',
+                        'Quantity': str(item.quantity)
+                            if item.quantity else '1',
+                        'Item Total': f'${item.price:.2f}'
+                            if item.price else '$0.00',
+                        'Category': '',
+                    })
+
+    return not failed
 
 
 def main():
@@ -102,9 +358,18 @@ def main():
     parser = argparse.ArgumentParser(description='Amazon Statement Generator')
     parser.add_argument('--verbose', '-v', action='count')
     parser.add_argument('--amazon-username', '-u', action='append', default=[],
-                        help='Amazon username (repeatable, or set AMAZON_USERNAME env var)')
+                        help='Amazon username (repeatable, or set AMAZON_USERNAME '
+                             'env var; cannot be mixed with AMAZON_* credentials)')
     parser.add_argument('--amazon-password', '-p', action='append', default=[],
-                        help='Amazon password (repeatable, or set AMAZON_PASSWORD env var)')
+                        help='Amazon password (repeatable, or set AMAZON_PASSWORD '
+                             'env var; cannot be mixed with AMAZON_* credentials)')
+    parser.add_argument('--amazon-otp-secret-key', action='append', default=[],
+                        metavar='SECRET',
+                        help='Amazon TOTP secret (repeatable, paired with usernames)')
+    parser.add_argument('--amazon-account', action='append', default=[],
+                        metavar='NAME',
+                        help='Persisted Amazon session name (repeatable; required '
+                             'when using multiple accounts)')
     parser.add_argument('--year', '-y', type=int, default=None,
                         help='Year to fetch Amazon order history for')
     parser.add_argument('--statement-text', action='append', default=[], metavar='FILE',
@@ -143,8 +408,8 @@ def main():
     years = parse.statement_years(statement_files)
 
     if not has_orders_report:
-        fetch_orders(args.amazon_username, args.amazon_password, years, args,
-                     orders, order_items)
+        if not fetch_orders(years, args, orders, order_items):
+            return 1
 
     locators, date_amounts = match.build_indexes(chase_transactions)
 
