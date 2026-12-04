@@ -49,6 +49,7 @@ python3 asgen.py --gnucash-book book.gnucash --dry-run --output-dir out/ stateme
 
 ## Commits
 
+- Commit directly to `master`; do not open pull requests unless explicitly asked.
 - Lowercase imperative subject; body explains behavior or environment assumptions.
 - Required trailers:
   `Assisted-by: <Tool>:<Model>` and `Signed-off-by: <Name> <email>`
