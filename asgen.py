@@ -23,10 +23,12 @@ https://chrome.google.com/webstore/detail/amazon-order-history-repo/mgkilgclilaj
 '''
 
 import argparse
+import datetime
 import logging
 import os
 import re
 import sys
+import tomllib
 
 from collections import defaultdict
 from dataclasses import dataclass
@@ -102,6 +104,66 @@ def _ensure_unique_accounts(credentials):
             raise CredentialError(
                 f'duplicate Amazon account name {credential.account!r}')
         seen.add(credential.account)
+
+
+def default_config_path(environ=None):
+    """Return the per-user asgen config file, honoring XDG/APPDATA."""
+    environ = os.environ if environ is None else environ
+    if os.name == 'nt':
+        base = environ.get('APPDATA') or os.path.expanduser('~')
+    else:
+        base = (environ.get('XDG_CONFIG_HOME')
+                or os.path.expanduser('~/.config'))
+    return os.path.join(base, 'asgen', 'config.toml')
+
+
+def _normalize_config_credentials(path):
+    """Read [amazon.<name>] credential tables from a TOML config."""
+    if not path or not os.path.exists(path):
+        return []
+
+    try:
+        with open(path, 'rb') as handle:
+            data = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise CredentialError(
+            f'cannot read Amazon config {path}: {exc}') from None
+
+    amazon = data.get('amazon') or {}
+    if not isinstance(amazon, dict):
+        raise CredentialError(f'{path}: "amazon" must be a table of accounts')
+    if not amazon:
+        return []
+
+    credentials = []
+    for name, values in amazon.items():
+        table = f'amazon.{name}'
+        if not isinstance(values, dict):
+            raise CredentialError(f'{path}: [{table}] must be a table')
+        username = values.get('username') or ''
+        if not isinstance(username, str) or not username.strip():
+            raise CredentialError(f'{path}: [{table}] needs a username')
+        username = username.strip()
+        password = values.get('password') or ''
+        if not isinstance(password, str):
+            raise CredentialError(f'{path}: [{table}].password must be text')
+        otp_secret = values.get('otp_secret_key') or ''
+        if not isinstance(otp_secret, str):
+            raise CredentialError(
+                f'{path}: [{table}].otp_secret_key must be text')
+        if not password:
+            logging.warning(
+                'Amazon account %s has no password in %s; only a persisted '
+                'session can sign in', name, path)
+        credentials.append(AmazonCredentials(
+            username=username,
+            password=password,
+            otp_secret_key=otp_secret.strip() or None,
+            account=_account_name(values.get('account') or name, table),
+        ))
+
+    _ensure_unique_accounts(credentials)
+    return credentials
 
 
 def _normalize_cli_credentials(args):
@@ -243,22 +305,90 @@ def normalize_credentials(args, environ=None):
             'and through AMAZON_* environment variables')
     if cli_present:
         return _normalize_cli_credentials(args)
-    return _normalize_environment_credentials(legacy, indexed)
+    if environment_present:
+        return _normalize_environment_credentials(legacy, indexed)
+
+    explicit = getattr(args, 'config', None) or environ.get('ASGEN_CONFIG')
+    path = explicit or default_config_path(environ)
+    credentials = _normalize_config_credentials(path)
+    if explicit and not credentials and not os.path.exists(path):
+        raise CredentialError(f'Amazon config not found: {path}')
+    return credentials
 
 
-def _get_orders(amazon_orders, amazon_session, year, credentials):
+AMAZON_LOOKBACK_DAYS = 30
+AMAZON_RECENT_DAYS = 30
+AMAZON_MONTHS_3_DAYS = 92
+
+
+def order_window(date_range, today=None):
+    """Return the order-placed window to request from Amazon.
+
+    A charge trails its shipment by a day or two, so look back a month before
+    the statement's first transaction. Without a statement, default to the
+    last three months.
+    """
+    today = today or datetime.date.today()
+    if date_range:
+        start, end = date_range
+        return (start - datetime.timedelta(days=AMAZON_LOOKBACK_DAYS), end)
+    return (today - datetime.timedelta(days=AMAZON_MONTHS_3_DAYS), today)
+
+
+def fetch_specs(window, years, args, today=None):
+    """Choose amazon-orders filters that cover the window.
+
+    Amazon only exposes last-30-days, last-3-months, and per-year filters, so
+    pick the smallest one that covers the window and trim locally.
+    """
+    if args.year:
+        return [args.year]
+    if window is None:
+        return sorted(years)
+
+    today = today or datetime.date.today()
+    start, end = window
+    if start >= today - datetime.timedelta(days=AMAZON_RECENT_DAYS):
+        return ['last30']
+    if start >= today - datetime.timedelta(days=AMAZON_MONTHS_3_DAYS):
+        return ['months-3']
+    return [f'year-{year}' for year in range(start.year, end.year + 1)]
+
+
+def _spec_label(spec):
+    return f'year {spec}' if isinstance(spec, int) else f'filter {spec}'
+
+
+def _order_in_window(order, window):
+    """Return True when an order was placed inside the requested window."""
+    if window is None:
+        return True
+    placed = getattr(order, 'order_placed_date', None)
+    if placed is None:
+        return True
+    if isinstance(placed, datetime.datetime):
+        placed = placed.date()
+    return window[0] <= placed <= window[1]
+
+
+def _get_orders(amazon_orders, amazon_session, spec, credentials):
+    kwargs = {'full_details': True}
+    if isinstance(spec, int):
+        kwargs['year'] = spec
+    else:
+        kwargs['time_filter'] = spec
     try:
-        return amazon_orders.get_orders(year=year, full_details=True)
+        return amazon_orders.get_orders(**kwargs)
     except AmazonOrdersAuthRedirectError:
         logging.warning(
             'Amazon session for account %s (%s) needs a new sign-in; '
-            'retrying year %d once',
-            credentials.account, credentials.username, year)
+            'retrying %s once',
+            credentials.account, credentials.username, _spec_label(spec))
         amazon_session.login()
-        return amazon_orders.get_orders(year=year, full_details=True)
+        return amazon_orders.get_orders(**kwargs)
 
 
-def fetch_orders(years, args, orders, order_items):
+def fetch_orders(years, args, orders, order_items, date_range=None):
     """Fetch Amazon order history into the orders and order_items collections."""
     try:
         credentials = normalize_credentials(args)
@@ -274,12 +404,23 @@ def fetch_orders(years, args, orders, order_items):
             return False
         logging.warning(
             "No orders report found and no Amazon credentials provided. "
-            "Use --amazon-username/--amazon-password or set "
-            "AMAZON_USERNAME/AMAZON_PASSWORD environment variables.")
+            "Use --amazon-username/--amazon-password, set AMAZON_* "
+            "environment variables, or add accounts to %s.",
+            default_config_path())
         return True
 
-    years_to_fetch = [args.year] if args.year else sorted(years)
-    if not years_to_fetch:
+    if args.year:
+        window = None
+        specs = fetch_specs(None, years, args)
+    elif date_range or not years:
+        window = order_window(date_range)
+        specs = fetch_specs(window, years, args)
+        logging.info(
+            'Fetching orders placed %s through %s', window[0], window[1])
+    else:
+        window = None
+        specs = fetch_specs(None, years, args)
+    if not specs:
         logging.warning("No year specified and no years found in statements")
         return True
 
@@ -303,26 +444,31 @@ def fetch_orders(years, args, orders, order_items):
                 credentials_item.account, credentials_item.username, exc)
             continue
 
-        for year in years_to_fetch:
+        for spec in specs:
             logging.info(
-                'Fetching orders from Amazon for account %s (%s) year %d',
-                credentials_item.account, credentials_item.username, year)
+                'Fetching orders from Amazon for account %s (%s) %s',
+                credentials_item.account, credentials_item.username,
+                _spec_label(spec))
             try:
                 fetched_orders = _get_orders(
-                    amazon_orders, amazon_session, year, credentials_item)
+                    amazon_orders, amazon_session, spec, credentials_item)
             except AmazonOrdersError as exc:
                 failed = True
                 logging.error(
-                    'Amazon order fetch failed for account %s (%s) year %d: %s',
+                    'Amazon order fetch failed for account %s (%s) %s: %s',
                     credentials_item.account, credentials_item.username,
-                    year, exc)
+                    _spec_label(spec), exc)
                 continue
 
+            kept_orders = [order for order in fetched_orders
+                           if _order_in_window(order, window)]
             logging.info(
-                'Successfully fetched %d orders for account %s (%s) year %d',
+                'Successfully fetched %d orders for account %s (%s) %s '
+                '(%d inside the window)',
                 len(fetched_orders), credentials_item.account,
-                credentials_item.username, year)
-            for order in fetched_orders:
+                credentials_item.username, _spec_label(spec),
+                len(kept_orders))
+            for order in kept_orders:
                 order_id = order.order_number
                 item_titles = [item.title for item in order.items
                                if item.title]
@@ -370,8 +516,14 @@ def main():
                         metavar='NAME',
                         help='Persisted Amazon session name (repeatable; required '
                              'when using multiple accounts)')
+    parser.add_argument('--config', metavar='FILE',
+                        default=None,
+                        help='TOML file with [amazon.<name>] credentials '
+                             '(default: %s; or set ASGEN_CONFIG)'
+                             % default_config_path())
     parser.add_argument('--year', '-y', type=int, default=None,
-                        help='Year to fetch Amazon order history for')
+                        help='Year to fetch Amazon order history for '
+                             '(default: derived from the statement dates)')
     parser.add_argument('--statement-text', action='append', default=[], metavar='FILE',
                         help='Already-extracted statement text (repeatable); '
                              'skips pdftotext')
@@ -401,14 +553,20 @@ def main():
 
         logging.info("verbosity level = %d", args.verbose)
 
-    statement_files = parse.collect_statement_files(
-        args.filenames, args.statement_text, args.output_dir)
+    try:
+        statement_files = parse.collect_statement_files(
+            args.filenames, args.statement_text, args.output_dir)
+    except parse.PdfExtractionError as exc:
+        sys.stderr.write(f'Error - {exc}\n')
+        return 1
     orders, order_items, has_orders_report, chase_transactions = parse.load_csvs(
         args.filenames)
     years = parse.statement_years(statement_files)
+    date_range = parse.statement_date_range(statement_files)
 
     if not has_orders_report:
-        if not fetch_orders(years, args, orders, order_items):
+        if not fetch_orders(
+                years, args, orders, order_items, date_range=date_range):
             return 1
 
     locators, date_amounts = match.build_indexes(chase_transactions)

@@ -8,6 +8,7 @@ mode updates only transaction descriptions. No pdftotext or Amazon calls.
 
 import contextlib
 import csv
+import datetime
 import difflib
 import io
 import os
@@ -76,9 +77,10 @@ class FakeAmazonItem:
 
 
 class FakeAmazonOrder:
-    def __init__(self, order_number, items):
+    def __init__(self, order_number, items, order_placed_date=None):
         self.order_number = order_number
         self.items = items
+        self.order_placed_date = order_placed_date
 
 
 class FakeAmazonOrders:
@@ -91,12 +93,13 @@ class FakeAmazonOrders:
         self.calls = []
         FakeAmazonOrders.instances.append(self)
 
-    def get_orders(self, year, full_details):
-        self.calls.append((year, full_details))
-        errors = FakeAmazonOrders.errors.get(year, [])
+    def get_orders(self, year=None, full_details=False, time_filter=None):
+        key = year if year is not None else time_filter
+        self.calls.append((key, full_details))
+        errors = FakeAmazonOrders.errors.get(key, [])
         if errors:
             raise errors.pop(0)
-        return FakeAmazonOrders.responses.get(year, [])
+        return FakeAmazonOrders.responses.get(key, [])
 
 
 def reset_amazon_fakes():
@@ -268,6 +271,71 @@ def check_gnucash(interpreter, workdir):
     return 0
 
 
+def check_gnucash_order_index():
+    """An enriched row is found by its order ID, even when date+amount ties."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        import gnucash
+    except ImportError as exc:
+        sys.stderr.write(f"gnucash order index checks skipped: {exc}\n")
+        return 0
+
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(
+        """
+        CREATE TABLE accounts (guid TEXT PRIMARY KEY, name TEXT);
+        CREATE TABLE transactions (
+            guid TEXT PRIMARY KEY,
+            description TEXT,
+            post_date TEXT
+        );
+        CREATE TABLE splits (
+            tx_guid TEXT,
+            account_guid TEXT,
+            value_num BIGINT,
+            value_denom BIGINT
+        );
+        """
+    )
+    conn.execute("INSERT INTO accounts VALUES ('acct', 'Prime Visa 9999')")
+    rows = (
+        ("a", "Amazon Garden of Life order 111-1111111-1111111"),
+        ("b", "Amazon Garden of Life order 222-2222222-2222222"),
+    )
+    for guid, description in rows:
+        conn.execute(
+            "INSERT INTO transactions VALUES (?, ?, '2026-10-30')",
+            (guid, description))
+        conn.execute(
+            "INSERT INTO splits VALUES (?, 'acct', -2269, 100)", (guid,))
+
+    try:
+        index = gnucash.build_index(conn, "acct")
+        candidate, detail = gnucash._candidate_rows(
+            index,
+            {"withdrawal": "22.69", "locator": None,
+             "order_number": "222-2222222-2222222"},
+            None)
+        if candidate is None or candidate["guid"] != "b":
+            raise AssertionError(f"order ID did not resolve the tie: {detail}")
+
+        candidate, detail = gnucash._candidate_rows(
+            index,
+            {"withdrawal": "22.69", "locator": None, "order_number": None},
+            {"Post Date": "10/30/2026"})
+        if candidate is not None or "ambiguous" not in detail:
+            raise AssertionError(
+                f"tie without an order ID should be ambiguous: {detail}")
+    except AssertionError as exc:
+        sys.stderr.write(f"gnucash order index check failed: {exc}\n")
+        return 1
+    finally:
+        conn.close()
+
+    print("gnucash order index OK: order IDs break date+amount ties")
+    return 0
+
+
 def check_amazon_auth():
     sys.path.insert(0, str(ROOT))
     try:
@@ -303,15 +371,17 @@ def check_amazon_auth():
         values.update(overrides)
         return SimpleNamespace(**values)
 
-    def run_fetch(args, years, environ=None):
+    def run_fetch(args, years, environ=None, date_range=None):
         orders = {}
         order_items = defaultdict(list)
         with patch.dict(os.environ, environ or {}, clear=True):
             with patch.object(asgen, "AmazonSession", FakeAmazonSession), \
-                    patch.object(asgen, "AmazonOrders", FakeAmazonOrders):
+                    patch.object(asgen, "AmazonOrders", FakeAmazonOrders), \
+                    patch.object(asgen, "_normalize_config_credentials",
+                                 lambda path: []):
                 with contextlib.redirect_stderr(io.StringIO()):
                     result = asgen.fetch_orders(
-                        years, args, orders, order_items)
+                        years, args, orders, order_items, date_range=date_range)
         return result, orders, order_items
 
     try:
@@ -399,6 +469,35 @@ def check_amazon_auth():
                 "AMAZON_PASSWORD_2": "pass2",
             }))
 
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            config.write_text(
+                '[amazon.lee]\n'
+                'username = "lee@example.com"\n'
+                'password = "secret"\n'
+                '\n'
+                '[amazon.heather]\n'
+                'username = "heather@example.com"\n'
+                'password = "secret2"\n'
+                'account = "home"\n'
+                'otp_secret_key = "otp2"\n',
+                encoding="utf-8")
+            credentials = asgen.normalize_credentials(
+                amazon_args(config=str(config)), {})
+            check([credential.account for credential in credentials] ==
+                  ["lee", "home"], "config account names")
+            check(credentials[0].otp_secret_key is None,
+                  "config missing OTP")
+            check(credentials[1].otp_secret_key == "otp2", "config OTP")
+
+            config.write_text("[amazon.lee\n", encoding="utf-8")
+            expect_credential_error(lambda: asgen.normalize_credentials(
+                amazon_args(config=str(config)), {}))
+
+            missing = Path(tmp) / "missing.toml"
+            expect_credential_error(lambda: asgen.normalize_credentials(
+                amazon_args(config=str(missing)), {}))
+
         reset_amazon_fakes()
         FakeAmazonOrders.responses = {
             2025: [FakeAmazonOrder("111-2223334", [
@@ -421,6 +520,37 @@ def check_amazon_auth():
               [2025, 2026], "single-account year calls")
         check(orders["111-2223334"]["items"] == "Widget",
               "single-account order merge")
+
+        reset_amazon_fakes()
+        today = datetime.date.today()
+        recent = (today - datetime.timedelta(days=40), today)
+        inside = FakeAmazonOrder(
+            "222-3334445", [FakeAmazonItem("New", 1, 2.0)],
+            today - datetime.timedelta(days=10))
+        outside = FakeAmazonOrder(
+            "333-4445556", [FakeAmazonItem("Old", 1, 2.0)],
+            today - datetime.timedelta(days=200))
+        FakeAmazonOrders.responses = {"months-3": [inside, outside]}
+        result, orders, _ = run_fetch(
+            amazon_args(amazon_username=["user@example.com"],
+                        amazon_password=["secret"]), [],
+            date_range=recent)
+        check(result, "recent window fetch result")
+        check([call[0] for call in FakeAmazonOrders.instances[0].calls] ==
+              ["months-3"], "recent window uses months-3")
+        check(set(orders) == {"222-3334445"},
+              "window trims orders placed outside it")
+
+        reset_amazon_fakes()
+        old = (datetime.date(2024, 11, 1), datetime.date(2024, 12, 1))
+        FakeAmazonOrders.responses = {"year-2024": []}
+        result, _, _ = run_fetch(
+            amazon_args(amazon_username=["user@example.com"],
+                        amazon_password=["secret"]), [],
+            date_range=old)
+        check(result, "old window fetch result")
+        check([call[0] for call in FakeAmazonOrders.instances[0].calls] ==
+              ["year-2024"], "old window uses a year filter")
 
         reset_amazon_fakes()
         FakeAmazonOrders.responses = {2026: []}
@@ -503,8 +633,91 @@ def check_amazon_auth():
     return 0
 
 
+def check_pdftotext():
+    """Verify the -table -> -layout fallback and PdfExtractionError paths."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        import parse
+    except ImportError as exc:
+        sys.stderr.write(f"pdftotext checks skipped: {exc}\n")
+        return 0
+
+    def fake_run(outcomes):
+        calls = []
+
+        def run(cmd, check=False, **kwargs):
+            mode = cmd[1]
+            calls.append(mode)
+            outcome = outcomes[mode]
+            if isinstance(outcome, Exception):
+                raise outcome
+            if outcome == 0:
+                Path(cmd[-1]).write_text(f"{mode}\n", encoding="utf-8")
+            return SimpleNamespace(returncode=outcome, stderr="")
+
+        return run, calls
+
+    def expect_error(outcomes, needle):
+        run, _ = fake_run(outcomes)
+        with patch.object(parse.subprocess, "run", run), \
+                tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "statement.pdf"
+            pdf.write_text("%PDF", encoding="utf-8")
+            try:
+                parse.collect_statement_files([str(pdf)], [], None)
+            except parse.PdfExtractionError as exc:
+                if needle in str(exc):
+                    return True
+                sys.stderr.write(f"unexpected pdftotext error: {exc}\n")
+                return False
+        sys.stderr.write("pdftotext error was not raised\n")
+        return False
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "statement.pdf"
+            pdf.write_text("%PDF", encoding="utf-8")
+
+            run, calls = fake_run({"-table": 0, "-layout": 0})
+            with patch.object(parse.subprocess, "run", run):
+                files = parse.collect_statement_files([str(pdf)], [], None)
+            if calls != ["-table"]:
+                raise AssertionError(f"expected only -table, got {calls}")
+            if Path(files[0][0]).read_text(encoding="utf-8") != "-table\n":
+                raise AssertionError("pdftotext preferred mode output")
+
+            run, calls = fake_run({"-table": 99, "-layout": 0})
+            outdir = Path(tmp) / "out"
+            with patch.object(parse.subprocess, "run", run):
+                files = parse.collect_statement_files(
+                    [str(pdf)], [], str(outdir))
+            if calls != ["-table", "-layout"]:
+                raise AssertionError(f"expected layout fallback, got {calls}")
+            if Path(files[0][0]) != outdir / "statement.txt":
+                raise AssertionError("extracted text did not move to output dir")
+            if Path(files[0][0]).read_text(encoding="utf-8") != "-layout\n":
+                raise AssertionError("pdftotext fallback mode output")
+
+        if not expect_error({"-table": 99, "-layout": 99}, "could not read"):
+            return 1
+        if not expect_error(
+                {"-table": FileNotFoundError(), "-layout": 0},
+                "pdftotext not found"):
+            return 1
+    except AssertionError as exc:
+        sys.stderr.write(f"pdftotext check failed: {exc}\n")
+        return 1
+
+    print("pdftotext OK: table mode, layout fallback, and clear failures")
+    return 0
+
+
 def main():
     ensure_venv()
+
+    status = check_pdftotext()
+    if status != 0:
+        return status
 
     status = check_amazon_auth()
     if status != 0:
@@ -548,6 +761,10 @@ def main():
         status = check_gnucash(interpreter, workdir)
         if status != 0:
             return status
+
+    status = check_gnucash_order_index()
+    if status != 0:
+        return status
     return 0
 
 

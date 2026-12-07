@@ -3,6 +3,7 @@
 """Input detection and statement parsing for asgen."""
 
 import csv
+import datetime
 import glob
 import logging
 import os
@@ -24,25 +25,31 @@ class PdfExtractionError(RuntimeError):
     """Raised when pdftotext cannot convert a statement PDF."""
 
 
-def _extract_pdf_text(filename):
-    """Convert a PDF to text beside it and return the text path.
+def _extract_pdf_text(filename, text_path=None):
+    """Convert a PDF to text and return the text path.
 
     Prefer pdftotext's -table mode for the Chase statement layout. Poppler 26
     removed -table, so fall back to -layout, which this parser also handles.
     """
-    generated = f"{os.path.splitext(filename)[0]}.txt"
+    if text_path is None:
+        text_path = f"{os.path.splitext(filename)[0]}.txt"
     failures = []
     for mode in ('-table', '-layout'):
         try:
             result = subprocess.run(
-                ["pdftotext", mode, "-enc", "UTF-8", filename], check=False)
+                ["pdftotext", mode, "-enc", "UTF-8", filename, text_path],
+                check=False, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE, text=True)
         except FileNotFoundError:
             raise PdfExtractionError(
                 'pdftotext not found; install poppler-utils or Xpdf and put '
                 'pdftotext on PATH') from None
-        if result.returncode == 0 and os.path.exists(generated):
-            return generated
-        failures.append(f"{mode} exited {result.returncode}")
+        if result.returncode == 0 and os.path.exists(text_path):
+            return text_path
+        detail = (result.stderr or '').strip().splitlines()
+        failures.append(
+            f"{mode} exited {result.returncode}"
+            + (f": {detail[-1]}" if detail else ''))
     raise PdfExtractionError(
         f"pdftotext could not read {filename} ({'; '.join(failures)})")
 
@@ -74,16 +81,34 @@ def collect_statement_files(filenames, statement_texts, output_dir=None):
             logging.debug("file %s", filename)
             if os.path.splitext(filename)[1] == '.pdf':
                 logging.info("file is pdf")
-                subprocess.run(["pdftotext", "-table", "-enc", "UTF-8", filename], check=False)
                 generated = f"{os.path.splitext(filename)[0]}.txt"
                 text_path = generated
                 if output_dir:
                     text_path = os.path.join(
                         output_dir, os.path.basename(generated))
-                    if os.path.exists(generated):
-                        os.replace(generated, text_path)
+                text_path = _extract_pdf_text(filename, text_path)
                 statement_files.append((text_path, output_base(filename)))
     return statement_files
+
+
+def statement_date_range(statement_files):
+    """Return the first and last transaction dates across the statements."""
+    dates = []
+    for text_path, _ in statement_files:
+        try:
+            with open(text_path, encoding='utf-8') as handle:
+                records = parse_statement(handle.read())
+        except OSError:
+            continue
+        for record in records:
+            try:
+                dates.append(datetime.datetime.strptime(
+                    record['transaction_date'], '%m/%d/%Y').date())
+            except ValueError:
+                continue
+    if not dates:
+        return None
+    return min(dates), max(dates)
 
 
 def load_csvs(filenames):

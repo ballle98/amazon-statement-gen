@@ -25,7 +25,7 @@ ACCOUNT_NAME = 'Prime Visa 9999'
 DESCRIPTION_COLUMN_LIMIT = 2048
 AMAZON_DESCRIPTION_PATTERN = (
     r'^(AMZN|Amazon|Prime Video|AMAZON|Kindle|Audible)')
-ORDER_ID_PATTERN = re.compile(r'\d{3}-\d{7}-\d{7}')
+ORDER_ID_PATTERN = re.compile(r'[A-Z0-9]{3}-\d{7}-\d{7}', re.IGNORECASE)
 LOCATOR_PATTERN = re.compile(r'\*([A-Z0-9]+)\b', re.IGNORECASE)
 
 
@@ -69,7 +69,13 @@ def account_guid(conn, account_name=ACCOUNT_NAME):
 
 
 def build_index(conn, guid):
-    """Build locator and post-date+amount indexes for one account, once."""
+    """Build order, locator, and post-date+amount indexes for one account.
+
+    Enriched descriptions keep their order ID but lose the Amazon locator, so
+    the order index is what makes a second run idempotent when two charges
+    share a post date and amount.
+    """
+    orders = {}
     locators = {}
     date_amounts = {}
     rows = conn.execute(
@@ -91,20 +97,32 @@ def build_index(conn, guid):
             'post_date': row[2],
             'cents': abs(_split_cents(row[3], row[4])),
         }
+        order_match = ORDER_ID_PATTERN.search(description)
+        if order_match:
+            orders.setdefault(order_match.group(0).upper(), []).append(candidate)
         locator_match = LOCATOR_PATTERN.search(description)
         if locator_match:
             key = locator_match.group(1).upper()
             locators.setdefault(key, []).append(candidate)
         key = (str(row[2])[:10], candidate['cents'])
         date_amounts.setdefault(key, []).append(candidate)
-    return locators, date_amounts
+    return orders, locators, date_amounts
 
 
 def _candidate_rows(index, record, transact):
     """Return (candidate, match_method) for one statement record."""
-    locators, date_amounts = index
+    order_ids, locators, date_amounts = index
     amount = _amount_cents(record['withdrawal'])
     locator = record.get('locator')
+    order_id = record.get('order_number')
+
+    if order_id:
+        rows = [row for row in order_ids.get(order_id.upper(), [])
+                if row['cents'] == amount]
+        if len(rows) == 1:
+            return rows[0], f'order {order_id}'
+        if len(rows) > 1:
+            return None, f'ambiguous order {order_id} ({len(rows)} matches)'
 
     if locator:
         rows = [row for row in locators.get(locator.upper(), [])

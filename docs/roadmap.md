@@ -34,9 +34,10 @@ Completed:
 6. Modernize Amazon auth (persisted sessions, per-account, explicit failure).
 
 Planned:
-7. Decommission History Reporter CSV input and the CSV output emitter.
+7. Add a GnuCash-only mode: `--gnucash-book` plus required `--start-date` and optional `--end-date` (default today), with no statement or Chase CSV. Match Amazon-pattern transactions that lack an order ID through Amazon transaction history (one charge per shipment) and fetch only the requested window.
+8. Decommission History Reporter CSV input, statement/Chase input, and the CSV output emitter once a clean GnuCash-only cycle is recorded.
 
-Deletion rule: keep the CSV emitter behind `--csv` for one full statement cycle after the GnuCash Description path is verified, then remove it.
+Deletion rule: keep the CSV emitter and statement path behind their current flags for one full statement cycle after the GnuCash Description path is verified, then remove them. No abstraction until the book-only path has two real callers.
 
 ## Phase 2 — Cloud app (deferred)
 
