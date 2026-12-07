@@ -13,6 +13,20 @@ import parse
 ACCOUNT = 'Prime Visa'
 
 
+def order_description(order_id, orders, order_items):
+    """Build the GnuCash description for one Amazon order."""
+    description = 'Amazon'
+    for item in order_items.get(order_id, []):
+        # A quantity > 1 can span multiple shipments; the item total is then
+        # the sum of those charges.
+        quantity = f"{item['Quantity']}x " if int(item['Quantity']) > 1 else ''
+        description += f" {quantity}{item['Title']}({item['Item Total']})"
+
+    if order_id in orders:
+        description += f" {orders[order_id]['items']}"
+    return description + f" {order_id}"
+
+
 def build_row(record, transact, orders, order_items):
     """Build the output CSV fields for one matched statement row."""
     order_id = record['order_number']
@@ -20,7 +34,7 @@ def build_row(record, transact, orders, order_items):
         'Account': ACCOUNT,
         'Transaction Date': record['transaction_date'],
         'Post Date': record['transaction_date'],
-        'Description': 'Amazon',
+        'Description': order_description(order_id, orders, order_items),
         'Withdrawal': record['withdrawal'],
         'Notes': f"Order Number {order_id}",
     }
@@ -31,15 +45,7 @@ def build_row(record, transact, orders, order_items):
         row['Notes'] += f" {transact['Transaction Date']}"
 
     for item in order_items[order_id]:
-        # A quantity > 1 can span multiple shipments; the item total is then
-        # the sum of those charges.
-        quantity = f"{item['Quantity']}x " if int(item['Quantity']) > 1 else ''
-        row['Description'] += f" {quantity}{item['Title']}({item['Item Total']})"
         row['Notes'] += f" {item['Category']}"
-
-    if order_id in orders:
-        row['Description'] += f" {orders[order_id]['items']}"
-    row['Description'] += f" {order_id}"
     return row
 
 

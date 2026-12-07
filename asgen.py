@@ -39,6 +39,7 @@ from amazonorders.exception import (
 )
 from amazonorders.orders import AmazonOrders
 from amazonorders.session import AmazonSession
+from amazonorders.transactions import AmazonTransactions
 
 import emit
 import gnucash
@@ -371,21 +372,78 @@ def _order_in_window(order, window):
     return window[0] <= placed <= window[1]
 
 
+def _credentials_label(credentials):
+    return f'account {credentials.account} ({credentials.username})'
+
+
+def _with_auth_retry(call, amazon_session, label, credentials):
+    """Run a signed-in Amazon call, re-logging-in once when redirected."""
+    try:
+        return call()
+    except AmazonOrdersAuthRedirectError:
+        logging.warning(
+            'Amazon session for %s needs a new sign-in; retrying %s once',
+            _credentials_label(credentials), label)
+        amazon_session.login()
+        return call()
+
+
+def _amazon_clients(credentials):
+    """Sign in once and return (session, orders client, transactions client)."""
+    config = AmazonSession.CONFIG_CLASS(
+        data={'account': credentials.account})
+    amazon_session = AmazonSession(
+        credentials.username,
+        credentials.password,
+        config=config,
+        otp_secret_key=credentials.otp_secret_key,
+    )
+    amazon_session.login()
+    return (amazon_session, AmazonOrders(amazon_session),
+            AmazonTransactions(amazon_session))
+
+
 def _get_orders(amazon_orders, amazon_session, spec, credentials):
     kwargs = {'full_details': True}
     if isinstance(spec, int):
         kwargs['year'] = spec
     else:
         kwargs['time_filter'] = spec
-    try:
-        return amazon_orders.get_orders(**kwargs)
-    except AmazonOrdersAuthRedirectError:
-        logging.warning(
-            'Amazon session for account %s (%s) needs a new sign-in; '
-            'retrying %s once',
-            credentials.account, credentials.username, _spec_label(spec))
-        amazon_session.login()
-        return amazon_orders.get_orders(**kwargs)
+    return _with_auth_retry(
+        lambda: amazon_orders.get_orders(**kwargs), amazon_session,
+        _spec_label(spec), credentials)
+
+
+def _merge_order(order, orders, order_items, order_id=None):
+    """Merge a fetched Amazon order into the description lookup tables."""
+    order_id = order_id or order.order_number
+    item_titles = [item.title for item in order.items if item.title]
+    orders[order_id] = {'items': ', '.join(item_titles)}
+    for item in order.items:
+        order_items[order_id].append({
+            'order id': order_id,
+            'Title': item.title or '',
+            'Quantity': str(item.quantity) if item.quantity else '1',
+            'Item Total': f'${item.price:.2f}' if item.price else '$0.00',
+            'Category': '',
+        })
+
+
+def _transaction_in_window(transaction, window):
+    """Return True when an Amazon charge falls inside the requested window."""
+    completed = getattr(transaction, 'completed_date', None)
+    if isinstance(completed, datetime.datetime):
+        completed = completed.date()
+    if completed is None:
+        return True
+    return window[0] <= completed <= window[1]
+
+
+def _transaction_days(window, today=None):
+    """Number of transaction-history days needed to reach the window start."""
+    today = today or datetime.date.today()
+    days = (today - window[0]).days
+    return max(days, AMAZON_LOOKBACK_DAYS)
 
 
 def fetch_orders(years, args, orders, order_items, date_range=None):
@@ -427,64 +485,153 @@ def fetch_orders(years, args, orders, order_items, date_range=None):
     failed = False
     for credentials_item in credentials:
         try:
-            config = AmazonSession.CONFIG_CLASS(
-                data={'account': credentials_item.account})
-            amazon_session = AmazonSession(
-                credentials_item.username,
-                credentials_item.password,
-                config=config,
-                otp_secret_key=credentials_item.otp_secret_key,
-            )
-            amazon_session.login()
-            amazon_orders = AmazonOrders(amazon_session)
+            amazon_session, amazon_orders, _ = _amazon_clients(credentials_item)
         except AmazonOrdersError as exc:
             failed = True
             logging.error(
-                'Amazon sign-in failed for account %s (%s): %s',
-                credentials_item.account, credentials_item.username, exc)
+                'Amazon sign-in failed for %s: %s',
+                _credentials_label(credentials_item), exc)
             continue
 
         for spec in specs:
             logging.info(
-                'Fetching orders from Amazon for account %s (%s) %s',
-                credentials_item.account, credentials_item.username,
-                _spec_label(spec))
+                'Fetching orders from Amazon for %s %s',
+                _credentials_label(credentials_item), _spec_label(spec))
             try:
                 fetched_orders = _get_orders(
                     amazon_orders, amazon_session, spec, credentials_item)
             except AmazonOrdersError as exc:
                 failed = True
                 logging.error(
-                    'Amazon order fetch failed for account %s (%s) %s: %s',
-                    credentials_item.account, credentials_item.username,
+                    'Amazon order fetch failed for %s %s: %s',
+                    _credentials_label(credentials_item),
                     _spec_label(spec), exc)
                 continue
 
             kept_orders = [order for order in fetched_orders
                            if _order_in_window(order, window)]
             logging.info(
-                'Successfully fetched %d orders for account %s (%s) %s '
+                'Successfully fetched %d orders for %s %s '
                 '(%d inside the window)',
-                len(fetched_orders), credentials_item.account,
-                credentials_item.username, _spec_label(spec),
-                len(kept_orders))
+                len(fetched_orders), _credentials_label(credentials_item),
+                _spec_label(spec), len(kept_orders))
             for order in kept_orders:
-                order_id = order.order_number
-                item_titles = [item.title for item in order.items
-                               if item.title]
-                orders[order_id] = {'items': ', '.join(item_titles)}
-                for item in order.items:
-                    order_items[order_id].append({
-                        'order id': order_id,
-                        'Title': item.title or '',
-                        'Quantity': str(item.quantity)
-                            if item.quantity else '1',
-                        'Item Total': f'${item.price:.2f}'
-                            if item.price else '$0.00',
-                        'Category': '',
-                    })
+                _merge_order(order, orders, order_items)
 
     return not failed
+
+
+def fetch_book_matches(targets, credentials, start_date, end_date,
+                       account_name, today=None):
+    """Fetch Amazon transactions and order details for unenriched book rows.
+
+    Returns (matches, orders, order_items, errors), or None when any requested
+    account fails. Matching is cross-account, but each order is fetched from
+    the account whose transaction supplied it.
+    """
+    window = (start_date - datetime.timedelta(days=AMAZON_LOOKBACK_DAYS),
+              end_date)
+    days = _transaction_days(window, today)
+    sources = []
+    failed = False
+    for credentials_item in credentials:
+        try:
+            amazon_session, amazon_orders, transactions_client = \
+                _amazon_clients(credentials_item)
+        except AmazonOrdersError as exc:
+            failed = True
+            logging.error('Amazon sign-in failed for %s: %s',
+                          _credentials_label(credentials_item), exc)
+            continue
+
+        try:
+            fetched = _with_auth_retry(
+                lambda: transactions_client.get_transactions(days=days),
+                amazon_session, 'transaction history', credentials_item)
+        except AmazonOrdersError as exc:
+            failed = True
+            logging.error('Amazon transaction fetch failed for %s: %s',
+                          _credentials_label(credentials_item), exc)
+            continue
+
+        kept = [transaction for transaction in fetched
+                if _transaction_in_window(transaction, window)]
+        logging.info(
+            'Fetched %d Amazon transactions for %s (%d inside the window)',
+            len(fetched), _credentials_label(credentials_item), len(kept))
+        sources.extend(
+            (transaction, amazon_session, amazon_orders, credentials_item)
+            for transaction in kept)
+
+    if failed:
+        return None
+
+    matches, errors = match.match_book_targets(
+        targets, [source[0] for source in sources],
+        match.card_last4(account_name))
+    logging.info('%d of %d GnuCash charge(s) matched to Amazon orders',
+                 len(matches), len(targets))
+
+    clients = {id(source[0]): source[1:] for source in sources}
+    orders = defaultdict(dict)
+    order_items = defaultdict(list)
+    fetched_orders = set()
+    for found in matches:
+        order_id = found['order_number']
+        if order_id in fetched_orders:
+            continue
+        amazon_session, amazon_orders, credentials_item = \
+            clients[id(found['transaction'])]
+        try:
+            order = _with_auth_retry(
+                lambda: amazon_orders.get_order(order_id), amazon_session,
+                f'order {order_id}', credentials_item)
+        except AmazonOrdersError as exc:
+            logging.error(
+                'Amazon order fetch failed for order %s via %s: %s',
+                order_id, _credentials_label(credentials_item), exc)
+            return None
+        _merge_order(order, orders, order_items, order_id=order_id)
+        fetched_orders.add(order_id)
+
+    return matches, orders, order_items, errors
+
+
+def enrich_book_window(args, start_date, end_date):
+    """Run GnuCash book-only enrichment for a date range."""
+    targets = gnucash.find_book_targets(
+        args.gnucash_book, args.gnucash_account, start_date, end_date)
+    logging.info('%d Amazon charge(s) from %s through %s need a description',
+                 len(targets), start_date, end_date)
+    if not targets:
+        gnucash.enrich_book(
+            args.gnucash_book, [], {}, {}, args.gnucash_account,
+            args.dry_run, args.output_dir)
+        return True
+
+    try:
+        credentials = normalize_credentials(args)
+    except CredentialError as exc:
+        sys.stderr.write(f'Error - {exc}\n')
+        return False
+
+    if not credentials:
+        sys.stderr.write(
+            'Error - GnuCash book mode needs Amazon credentials; add accounts '
+            f'to {default_config_path()} or pass --amazon-username and '
+            '--amazon-password\n')
+        return False
+
+    result = fetch_book_matches(
+        targets, credentials, start_date, end_date, args.gnucash_account)
+    if result is None:
+        return False
+
+    matches, orders, order_items, errors = result
+    gnucash.enrich_book(
+        args.gnucash_book, matches, orders, order_items, args.gnucash_account,
+        args.dry_run, args.output_dir, errors=errors)
+    return True
 
 
 def main():
@@ -524,6 +671,12 @@ def main():
     parser.add_argument('--year', '-y', type=int, default=None,
                         help='Year to fetch Amazon order history for '
                              '(default: derived from the statement dates)')
+    parser.add_argument('--start-date', metavar='YYYY-MM-DD',
+                        help='First GnuCash post date to enrich in book-only '
+                             'mode (required without a statement)')
+    parser.add_argument('--end-date', metavar='YYYY-MM-DD',
+                        help='Last GnuCash post date to enrich in book-only '
+                             'mode (default: today)')
     parser.add_argument('--statement-text', action='append', default=[], metavar='FILE',
                         help='Already-extracted statement text (repeatable); '
                              'skips pdftotext')
@@ -544,6 +697,22 @@ def main():
 
     if args.dry_run and not args.gnucash_book:
         parser.error('--dry-run requires --gnucash-book')
+    if (args.start_date or args.end_date) and not args.gnucash_book:
+        parser.error('--start-date and --end-date require --gnucash-book')
+
+    start_date = end_date = None
+    if args.start_date or args.end_date:
+        try:
+            start_date = (datetime.date.fromisoformat(args.start_date)
+                          if args.start_date else None)
+            end_date = (datetime.date.fromisoformat(args.end_date)
+                        if args.end_date else datetime.date.today())
+        except ValueError:
+            parser.error('--start-date and --end-date must be YYYY-MM-DD')
+        if start_date is None:
+            parser.error('--start-date is required with --end-date')
+        if start_date > end_date:
+            parser.error('--start-date must be on or before --end-date')
 
     if args.verbose:
         if args.verbose == 1:
@@ -559,6 +728,24 @@ def main():
     except parse.PdfExtractionError as exc:
         sys.stderr.write(f'Error - {exc}\n')
         return 1
+
+    if args.gnucash_book and not statement_files:
+        if args.year:
+            parser.error('--year cannot be used with GnuCash book-only mode; '
+                         'use --start-date and --end-date')
+        if start_date is None:
+            parser.error('--start-date is required when --gnucash-book is used '
+                         'without a statement')
+        if args.filenames:
+            logging.warning(
+                'GnuCash book-only mode ignores file inputs: %s',
+                ' '.join(args.filenames))
+        if args.csv:
+            logging.warning('--csv has no effect in GnuCash book-only mode')
+        if not enrich_book_window(args, start_date, end_date):
+            return 1
+        return 0
+
     orders, order_items, has_orders_report, chase_transactions = parse.load_csvs(
         args.filenames)
     years = parse.statement_years(statement_files)

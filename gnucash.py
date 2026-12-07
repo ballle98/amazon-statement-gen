@@ -109,6 +109,55 @@ def build_index(conn, guid):
     return orders, locators, date_amounts
 
 
+def find_targets(conn, guid, start_date, end_date):
+    """Return Amazon charges that still need an order description.
+
+    A target is an Amazon-pattern transaction inside [start_date, end_date]
+    whose description does not already contain an order ID. Transactions
+    outside the range and already-enriched transactions are never touched.
+    """
+    start = start_date.isoformat()
+    end = end_date.isoformat()
+    rows = conn.execute(
+        '''
+        SELECT DISTINCT t.guid, t.description, t.post_date,
+                        s.value_num, s.value_denom
+          FROM transactions t
+          JOIN splits s ON s.tx_guid = t.guid
+         WHERE s.account_guid = ?
+        ''',
+        (guid,)).fetchall()
+
+    targets = []
+    for row in rows:
+        description = row[1] or ''
+        if not _amazon_description(description):
+            continue
+        if ORDER_ID_PATTERN.search(description):
+            continue
+        post_date = str(row[2] or '')[:10]
+        if not post_date or post_date < start or post_date > end:
+            continue
+        targets.append({
+            'guid': row[0],
+            'description': description,
+            'post_date': post_date,
+            'cents': abs(_split_cents(row[3], row[4])),
+        })
+    return targets
+
+
+def find_book_targets(book_path, account_name=ACCOUNT_NAME, start_date=None,
+                      end_date=None):
+    """Open a book read-only and return its unenriched Amazon charges."""
+    conn = _connect(book_path, dry_run=True)
+    try:
+        guid = account_guid(conn, account_name)
+        return find_targets(conn, guid, start_date, end_date)
+    finally:
+        conn.close()
+
+
 def _candidate_rows(index, record, transact):
     """Return (candidate, match_method) for one statement record."""
     order_ids, locators, date_amounts = index
@@ -194,6 +243,104 @@ def _write_report(base_name, plans, errors, dry_run):
                 report.write(f'{error}\n')
     logging.info('GnuCash update report: %s', report_path)
     return report_path
+
+
+def _report_base(book_path, output_dir=None):
+    source = Path(book_path)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+        return os.path.join(output_dir, source.stem)
+    return str(source.with_suffix(''))
+
+
+def enrich_book(book_path, matches, orders, order_items,
+                account_name=ACCOUNT_NAME, dry_run=False, output_dir=None,
+                errors=None):
+    """Apply Amazon transaction matches to unenriched GnuCash descriptions.
+
+    Only `transactions.description` is written, and only for matches the
+    caller already resolved. Already-enriched descriptions are reported as
+    conflicts and left alone.
+    """
+    staged = None
+    work_path = book_path
+    if not dry_run:
+        backup = backup_book(book_path)
+        logging.info('GnuCash backup created: %s', backup)
+        staged = _stage_book(book_path)
+        work_path = staged
+
+    conn = _connect(work_path, dry_run)
+    success = False
+    total_updates = 0
+    try:
+        account_guid(conn, account_name)
+        plans = []
+        problems = list(errors or [])
+        if not dry_run:
+            conn.execute('BEGIN IMMEDIATE')
+
+        for found in matches:
+            order_id = found['order_number']
+            detail = f'order {order_id}, {found["detail"]}'
+            row = conn.execute(
+                'SELECT description FROM transactions WHERE guid = ?',
+                (found['guid'],)).fetchone()
+            if row is None:
+                problems.append(
+                    f'GnuCash transaction disappeared: {found["guid"]} '
+                    f'[{detail}]')
+                continue
+
+            current = row[0] or ''
+            if order_id not in orders:
+                problems.append(
+                    f'No order items fetched for {order_id} '
+                    f'(GnuCash {found["guid"]})')
+                continue
+            description = emit.order_description(
+                order_id, orders, order_items)[:DESCRIPTION_COLUMN_LIMIT]
+
+            if current == description:
+                plans.append(('unchanged', found['guid'], description, detail))
+            elif _generic_description(current):
+                plans.append(('update', found['guid'], description, detail))
+            else:
+                message = (f'Description conflict: {found["guid"]} currently '
+                           f'{current!r}; refusing to overwrite')
+                logging.warning(message)
+                sys.stderr.write(f'Error - {message}\n')
+                problems.append(message)
+
+        _write_report(_report_base(book_path, output_dir), plans, problems,
+                      dry_run)
+
+        if not dry_run:
+            updates = [plan for plan in plans if plan[0] == 'update']
+            for _, tx_guid, description, _ in updates:
+                cursor = conn.execute(
+                    'UPDATE transactions SET description = ? WHERE guid = ?',
+                    (description, tx_guid))
+                if cursor.rowcount != 1:
+                    raise RuntimeError(
+                        f'failed to update transaction {tx_guid}')
+            total_updates = len(updates)
+            logging.info('Staged %d GnuCash description(s)', total_updates)
+            conn.commit()
+
+        success = True
+    except Exception:
+        if not dry_run:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+        if staged is not None:
+            if success and total_updates:
+                shutil.copy2(staged, book_path)
+                logging.info('Copied %d GnuCash description update(s) into %s',
+                             total_updates, book_path)
+            os.unlink(staged)
 
 
 def enrich_statements(statement_files, orders, order_items, locators,

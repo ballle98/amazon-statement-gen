@@ -87,10 +87,12 @@ class FakeAmazonOrders:
     instances = []
     responses = {}
     errors = {}
+    order_responses = {}
 
     def __init__(self, amazon_session):
         self.amazon_session = amazon_session
         self.calls = []
+        self.order_calls = []
         FakeAmazonOrders.instances.append(self)
 
     def get_orders(self, year=None, full_details=False, time_filter=None):
@@ -101,6 +103,34 @@ class FakeAmazonOrders:
             raise errors.pop(0)
         return FakeAmazonOrders.responses.get(key, [])
 
+    def get_order(self, order_id):
+        self.order_calls.append(order_id)
+        return FakeAmazonOrders.order_responses[order_id]
+
+
+class FakeAmazonTransaction:
+    def __init__(self, completed_date, grand_total, order_number,
+                 payment_method_last_4="9999", is_refund=None):
+        self.completed_date = completed_date
+        self.grand_total = grand_total
+        self.order_number = order_number
+        self.payment_method_last_4 = payment_method_last_4
+        self.is_refund = (grand_total > 0) if is_refund is None else is_refund
+
+
+class FakeAmazonTransactions:
+    instances = []
+
+    def __init__(self, amazon_session, transactions=None):
+        self.amazon_session = amazon_session
+        self.transactions = transactions or []
+        self.calls = []
+        FakeAmazonTransactions.instances.append(self)
+
+    def get_transactions(self, days=365, order_id=None):
+        self.calls.append((days, order_id))
+        return list(self.transactions)
+
 
 def reset_amazon_fakes():
     FakeAmazonSession.instances.clear()
@@ -108,6 +138,8 @@ def reset_amazon_fakes():
     FakeAmazonOrders.instances.clear()
     FakeAmazonOrders.responses = {}
     FakeAmazonOrders.errors = {}
+    FakeAmazonOrders.order_responses = {}
+    FakeAmazonTransactions.instances.clear()
 
 
 def ensure_venv():
@@ -138,7 +170,8 @@ def run(command, workdir):
     return result
 
 
-def create_gnucash_book(path):
+def create_gnucash_book(path, transactions=None):
+    transactions = TRANSACTIONS if transactions is None else transactions
     conn = sqlite3.connect(path)
     conn.executescript(
         """
@@ -183,7 +216,7 @@ def create_gnucash_book(path):
         """INSERT INTO accounts VALUES (
             ?, ?, ?, NULL, 100, 0, NULL, '', '', 0, 0)""",
         (ACCOUNT_GUID, "Prime Visa 9999", "CREDIT"))
-    for index, (guid, post_date, description, cents) in enumerate(TRANSACTIONS):
+    for index, (guid, post_date, description, cents) in enumerate(transactions):
         conn.execute(
             "INSERT INTO transactions VALUES (?, ?, '', ?, ?, ?)",
             (guid, "currency", post_date, post_date, description))
@@ -336,6 +369,185 @@ def check_gnucash_order_index():
     return 0
 
 
+def check_gnucash_book_only():
+    """Book-only mode matches unenriched charges through Amazon transactions."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        import asgen
+        import gnucash
+        from amazonorders.exception import AmazonOrdersError
+    except ImportError as exc:
+        sys.stderr.write(f"gnucash book-only checks skipped: {exc}\n")
+        return 0
+
+    def check(condition, message):
+        if not condition:
+            raise AssertionError(message)
+
+    account = "Prime Visa 9999"
+    start = datetime.date(2026, 10, 1)
+    end = datetime.date(2026, 10, 31)
+    today = datetime.date(2026, 11, 5)
+    book_rows = (
+        ("book-x", "2026-10-15 10:59:00", "AMZN*AB12CD3", 2269),
+        ("book-b", "2026-10-16 10:59:00", "Amazon Prime Video", 1649),
+        ("book-c1", "2026-10-20 10:59:00", "AMZN*SHIPY1", 500),
+        ("book-c2", "2026-10-20 10:59:00", "AMZN*SHIPY2", 500),
+        ("book-d", "2026-10-25 10:59:00", "AMZN*AMBX1", 999),
+        ("book-e", "2026-10-26 10:59:00",
+         "Amazon Already 111-1111111-1111111", 1234),
+        ("book-f", "2026-08-01 10:59:00", "AMZN*OLDXX1", 777),
+        ("book-g", "2026-10-27 10:59:00", "Grocery Store", 333),
+    )
+
+    def transactions():
+        return [
+            FakeAmazonTransaction(
+                datetime.date(2026, 10, 15), -22.69, "111-0000001-0000001"),
+            FakeAmazonTransaction(
+                datetime.date(2026, 10, 20), -5.00, "111-0000002-0000002"),
+            FakeAmazonTransaction(
+                datetime.date(2026, 10, 20), -5.00, "111-0000002-0000002"),
+            FakeAmazonTransaction(
+                datetime.date(2026, 10, 25), -9.99, "111-0000003-0000003"),
+            FakeAmazonTransaction(
+                datetime.date(2026, 10, 25), -9.99, "111-0000004-0000004"),
+            FakeAmazonTransaction(
+                datetime.date(2026, 10, 18), -11.11, "111-0000005-0000005",
+                payment_method_last_4="9999"),
+        ]
+
+    FakeAmazonOrders.order_responses = {
+        "111-0000001-0000001": FakeAmazonOrder(
+            "111-0000001-0000001", [FakeAmazonItem("Widget", 1, 20.00)]),
+        "111-0000002-0000002": FakeAmazonOrder(
+            "111-0000002-0000002", [FakeAmazonItem("Book", 1, 4.75)]),
+    }
+    credentials = [asgen.AmazonCredentials(
+        username="user@example.com", password="secret",
+        otp_secret_key=None, account="test")]
+
+    def fake_clients(_credentials):
+        session = FakeAmazonSession()
+        return (session, FakeAmazonOrders(session),
+                FakeAmazonTransactions(session, transactions()))
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            book = workdir / BOOK
+            out = workdir / "out"
+            create_gnucash_book(book, book_rows)
+            before_transactions, before_splits = gnucash_state(book)
+
+            targets = gnucash.find_book_targets(book, account, start, end)
+            check({target["guid"] for target in targets} ==
+                  {"book-x", "book-b", "book-c1", "book-c2", "book-d"},
+                  f"unexpected book targets: {targets}")
+
+            with patch.object(asgen, "_amazon_clients", fake_clients):
+                result = asgen.fetch_book_matches(
+                    targets, credentials, start, end, account, today=today)
+            check(result is not None, "book match fetch returned no result")
+            matches, orders, order_items, errors = result
+            check(len(matches) == 3, f"expected 3 matches, got {len(matches)}")
+            check(len(errors) == 2, f"expected 2 problems, got {errors}")
+            check(set(orders) == {"111-0000001-0000001",
+                                  "111-0000002-0000002"},
+                  f"unexpected fetched orders: {set(orders)}")
+            check(FakeAmazonTransactions.instances[0].calls == [(65, None)],
+                  "transaction history day window")
+            check(FakeAmazonOrders.instances[0].order_calls ==
+                  ["111-0000001-0000001", "111-0000002-0000002"],
+                  "orders are fetched once each")
+
+            gnucash.enrich_book(
+                book, matches, orders, order_items, account, dry_run=True,
+                output_dir=str(out))
+            report = out / f"{book.stem}-gnucash-description-updates.txt"
+            first_line = report.read_text(encoding="utf-8").splitlines()[0]
+            check(first_line == "Dry run 3 GnuCash transaction description(s)",
+                  f"unexpected dry-run report: {first_line}")
+            check(gnucash_state(book) == (before_transactions, before_splits),
+                  "dry run changed the GnuCash book")
+
+            gnucash.enrich_book(
+                book, matches, orders, order_items, account,
+                output_dir=str(out))
+            first_line = report.read_text(encoding="utf-8").splitlines()[0]
+            check(first_line == "Updated 3 GnuCash transaction description(s)",
+                  f"unexpected update report: {first_line}")
+
+            after_transactions, after_splits = gnucash_state(book)
+            check(after_splits == before_splits, "GnuCash splits changed")
+            descriptions = {row[0]: row[5] for row in after_transactions}
+            check("111-0000001-0000001" in descriptions["book-x"],
+                  "single-charge order was not described")
+            check("111-0000002-0000002" in descriptions["book-c1"] and
+                  "111-0000002-0000002" in descriptions["book-c2"],
+                  "both shipments of one order were not described")
+            check(descriptions["book-e"] ==
+                  "Amazon Already 111-1111111-1111111",
+                  "already-enriched description changed")
+            check(descriptions["book-f"] == "AMZN*OLDXX1",
+                  "out-of-range description changed")
+            for before, after in zip(before_transactions, after_transactions):
+                check(before[:5] == after[:5],
+                      "non-description transaction fields changed")
+
+            targets = gnucash.find_book_targets(book, account, start, end)
+            check({target["guid"] for target in targets} ==
+                  {"book-b", "book-d"},
+                  f"rerun targets changed: {targets}")
+            FakeAmazonOrders.instances.clear()
+            with patch.object(asgen, "_amazon_clients", fake_clients):
+                rerun = asgen.fetch_book_matches(
+                    targets, credentials, start, end, account, today=today)
+            check(rerun is not None, "rerun match fetch returned no result")
+            rerun_matches, _, _, rerun_errors = rerun
+            check(rerun_matches == [], "rerun matched an enriched row")
+            check(len(rerun_errors) == 2, f"unexpected rerun problems: {rerun_errors}")
+            gnucash.enrich_book(book, rerun_matches, {}, {}, account,
+                                output_dir=str(out))
+            first_line = report.read_text(encoding="utf-8").splitlines()[0]
+            check(first_line == "Updated 0 GnuCash transaction description(s)",
+                  f"rerun was not a no-op: {first_line}")
+            check(gnucash_state(book) == (after_transactions, after_splits),
+                  "rerun changed the GnuCash book")
+
+            def failing_clients(_credentials):
+                raise AmazonOrdersError("sign-in failed")
+
+            with patch.object(asgen, "_amazon_clients", failing_clients):
+                failed = asgen.fetch_book_matches(
+                    targets, credentials, start, end, account, today=today)
+            check(failed is None, "account failure did not abort enrichment")
+
+            interpreter = sys.executable
+            missing = subprocess.run(
+                [interpreter, str(ROOT / "asgen.py"),
+                 "--gnucash-book", str(book)],
+                capture_output=True, text=True)
+            check(missing.returncode != 0 and "start-date" in missing.stderr,
+                  "book-only mode accepted a missing --start-date")
+
+            reversed_dates = subprocess.run(
+                [interpreter, str(ROOT / "asgen.py"),
+                 "--gnucash-book", str(book),
+                 "--start-date", "2026-11-01",
+                 "--end-date", "2026-10-01"],
+                capture_output=True, text=True)
+            check(reversed_dates.returncode != 0 and
+                  "on or before" in reversed_dates.stderr,
+                  "book-only mode accepted a reversed date range")
+    except AssertionError as exc:
+        sys.stderr.write(f"gnucash book-only check failed: {exc}\n")
+        return 1
+
+    print("gnucash book-only OK: transactions matched, shipments and reruns safe")
+    return 0
+
+
 def check_amazon_auth():
     sys.path.insert(0, str(ROOT))
     try:
@@ -377,6 +589,8 @@ def check_amazon_auth():
         with patch.dict(os.environ, environ or {}, clear=True):
             with patch.object(asgen, "AmazonSession", FakeAmazonSession), \
                     patch.object(asgen, "AmazonOrders", FakeAmazonOrders), \
+                    patch.object(asgen, "AmazonTransactions",
+                                 FakeAmazonTransactions), \
                     patch.object(asgen, "_normalize_config_credentials",
                                  lambda path: []):
                 with contextlib.redirect_stderr(io.StringIO()):
@@ -763,6 +977,10 @@ def main():
             return status
 
     status = check_gnucash_order_index()
+    if status != 0:
+        return status
+
+    status = check_gnucash_book_only()
     if status != 0:
         return status
     return 0

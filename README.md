@@ -1,6 +1,6 @@
 # amazon-statement-gen
 
-This tool takes a Prime Visa statement PDF, finds Amazon order IDs with `pdftotext`, enriches them with Amazon order data, and either writes a GnuCash-importable CSV or updates the `Description` field of transactions already imported into a GnuCash SQLite book.
+This tool takes a Prime Visa statement PDF, finds Amazon order IDs with `pdftotext`, enriches them with Amazon order data, and either writes a GnuCash-importable CSV or updates the `Description` field of transactions already imported into a GnuCash SQLite book. In book-only mode it can skip the statement and recover order IDs from Amazon transaction history for a date range.
 
 GnuCash mode does not create transactions, change amounts, or touch splits/transfers. It only rewrites `transactions.description` for matching existing transactions.
 
@@ -14,7 +14,8 @@ When an orders report CSV is not available, the tool can fetch order history dir
 # Requirements
 
 - Python 3.12 or newer
-- `pdftotext` from [Xpdf](https://www.xpdfreader.com/download.html) or Poppler on `PATH` (`sudo apt install poppler-utils` on Debian/Ubuntu; Poppler 26+ is supported through the `-layout` fallback)
+- `pdftotext` from [Xpdf](https://www.xpdfreader.com/download.html) or Poppler on `PATH` (`sudo apt install poppler-utils` on Debian/Ubuntu; Poppler 26+ is supported through the `-layout` fallback). Only statement/PDF mode needs it; book-only mode does not.
+- Optional: the `amazon-orders[browser]` extra (Playwright) for the interactive `login --browser` sign-in.
 
 # Installation
 
@@ -70,10 +71,11 @@ This creates `dist/asgen.exe` (Windows) or `dist/asgen` (Linux) - a single file 
 usage: asgen.py [-h] [--verbose] [--amazon-username AMAZON_USERNAME]
                 [--amazon-password AMAZON_PASSWORD]
                 [--amazon-otp-secret-key SECRET] [--amazon-account NAME]
-                [--config FILE] [--year YEAR] [--statement-text FILE]
-                [--output-dir DIR] [--gnucash-book FILE]
-                [--gnucash-account NAME] [--dry-run] [--csv]
-                [filenames ...]
+                [--config FILE] [--year YEAR]
+                [--start-date YYYY-MM-DD] [--end-date YYYY-MM-DD]
+                [--statement-text FILE] [--output-dir DIR]
+                [--gnucash-book FILE] [--gnucash-account NAME]
+                [--dry-run] [--csv] [filenames ...]
 
 Amazon Statement Generator
 
@@ -93,6 +95,10 @@ options:
                         Persisted Amazon session name (repeatable; required when using multiple accounts)
   --config FILE         TOML file with [amazon.<name>] credentials (default: ~/.config/asgen/config.toml; or set ASGEN_CONFIG)
   --year, -y YEAR       Year to fetch Amazon order history for (default: derived from the statement dates)
+  --start-date YYYY-MM-DD
+                        First GnuCash post date to enrich in book-only mode (required without a statement)
+  --end-date YYYY-MM-DD
+                        Last GnuCash post date to enrich in book-only mode (default: today)
   --statement-text FILE
                         Already-extracted statement text (repeatable); skips pdftotext
   --output-dir DIR      Write generated CSV, error, and report files here
@@ -169,9 +175,40 @@ otp_secret_key = "totp-secret"
 ```
 
 CLI flags and `AMAZON_*` variables still take precedence over the config file; the
-config is read only when neither is present. Before the first run, sign each
-named account in with `amazon-orders --account <name> --username <email> login --browser`
-so the persisted cookie jar exists.
+config is read only when neither is present.
+
+## Persistent Amazon sessions
+
+`amazon-orders` keeps a cookie jar per account, so most runs do not need to sign
+in again:
+
+- default account: `~/.config/amazonorders/cookies.json`
+- named account: `~/.config/amazonorders/accounts/<name>/cookies.json`
+
+Sign each named account in once, after installing the browser extra:
+
+```bash
+python3 -m pip install "amazon-orders[browser]"   # inside venv/
+venv/bin/amazon-orders --account lee --username lee@example.com login --browser
+venv/bin/amazon-orders --account heather --username heather@example.com login --browser
+```
+
+The browser window is the recommended path because Amazon's JavaScript challenge
+cannot be solved by the legacy image-captcha code. Then confirm that the saved
+session still works:
+
+```bash
+venv/bin/amazon-orders --account lee check-session --verify
+```
+
+Sessions do expire. There is no fixed lifetime: Amazon can invalidate the cookie
+jar at any time, and it usually happens sooner after a password change, a new
+sign-in elsewhere, or a suspicious-IP challenge. `check-session --verify` is the
+quick test. When a session expires, rerun the `login --browser` command above;
+until then, asgen will retry a redirected request once and, if the retry also
+fails, stop before writing any output. Accounts with an empty `password` in the
+config can only use an existing jar, so refresh the browser session rather than
+expecting an automatic sign-in.
 
 Use `--statement-text FILE` when you already have text extracted from a statement
 (repeatable). It bypasses `pdftotext` and writes generated files next to that file,
@@ -203,12 +240,40 @@ python3 asgen.py --gnucash-book /path/to/book.gnucash --dry-run \
   statement.pdf chase.csv orders.csv
 ```
 
+## Book-only mode
+
+When the book already holds the charges, a statement and Chase CSV are optional.
+Pass a start date (and optionally an end date, which defaults to today):
+
+```bash
+python3 asgen.py --gnucash-book /path/to/book.gnucash \
+  --start-date 2026-09-01 --end-date 2026-11-30 --dry-run \
+  --output-dir /path/to/output
+```
+
+The tool reads Amazon-pattern transactions in that account and date range that
+do not already contain an order ID, fetches Amazon transaction history for the
+window (one month before the start through the end date), matches each charge to
+its Amazon transaction, and fetches only the distinct matched orders. A charge
+usually posts a day or two after Amazon completes it, so matching tolerates a
+`±2` day offset. Multiple shipments of one order appear as separate Amazon
+transactions with the same order number, and each charge receives the same
+order-level description.
+
+Nothing is guessed. A charge with no Amazon transaction, or with several
+transactions that resolve to different orders, is listed in the report and left
+unchanged. Already-enriched rows and rows outside the date range are never
+considered. `--start-date` is required in this mode; the command exits with an
+error instead of inferring a range.
+
 Each statement produces `<basename>-gnucash-description-updates.txt` in the output
-directory. The report lists updates, unchanged transactions, and unmatched rows.
-Already-enriched descriptions (those containing an order ID) are never overwritten,
-even if a different order source now yields different text; they appear as
-conflicts in the report. Pass `--csv` in GnuCash mode if you also want the legacy
-CSV output. Without `--gnucash-book`, the legacy CSV output remains the default.
+directory; book-only mode writes `<book-basename>-gnucash-description-updates.txt`
+beside the book (or in `--output-dir`). The report lists updates, unchanged
+transactions, and unmatched rows. Already-enriched descriptions (those containing
+an order ID) are never overwritten, even if a different order source now yields
+different text; they appear as conflicts in the report. Pass `--csv` in
+statement-based GnuCash mode if you also want the legacy CSV output. Without
+`--gnucash-book`, the legacy CSV output remains the default.
 
 # Verification
 
@@ -222,9 +287,12 @@ retry, and failure handling with fake sessions. It then copies synthetic fixture
 to a scratch directory, runs the CLI with `--statement-text`, diffs the generated
 CSV against `tests/expected/`, and runs GnuCash mode against a synthetic SQLite
 book. It verifies that descriptions are updated, splits are untouched, a second
-run is a no-op, and an order ID breaks a post-date/amount tie. It needs no network,
-no Amazon credentials, and no real statement data. When `venv/` exists the harness
-re-executes under its interpreter so the installed dependencies are available.
+run is a no-op, and an order ID breaks a post-date/amount tie. The book-only check
+matches fake Amazon transactions to unenriched charges, covers multi-shipment and
+ambiguous rows, confirms dry runs do not write, and rejects a missing
+`--start-date`. It needs no network, no Amazon credentials, and no real statement
+data. When `venv/` exists the harness re-executes under its interpreter so the
+installed dependencies are available.
 
 # Reference/Links
 - https://www.xpdfreader.com/pdftotext-man.html
