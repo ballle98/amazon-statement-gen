@@ -205,8 +205,10 @@ python3 asgen.py --gnucash-book /path/to/book.gnucash --dry-run \
 
 Each statement produces `<basename>-gnucash-description-updates.txt` in the output
 directory. The report lists updates, unchanged transactions, and unmatched rows.
-Pass `--csv` in GnuCash mode if you also want the legacy CSV output. Without
-`--gnucash-book`, the legacy CSV output remains the default.
+Already-enriched descriptions (those containing an order ID) are never overwritten,
+even if a different order source now yields different text; they appear as
+conflicts in the report. Pass `--csv` in GnuCash mode if you also want the legacy
+CSV output. Without `--gnucash-book`, the legacy CSV output remains the default.
 
 # Verification
 
