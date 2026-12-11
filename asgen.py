@@ -25,6 +25,7 @@ https://chrome.google.com/webstore/detail/amazon-order-history-repo/mgkilgclilaj
 import argparse
 import calendar
 import datetime
+import importlib.util
 import logging
 import os
 import re
@@ -487,6 +488,44 @@ def _credentials_label(credentials):
     return f'account {credentials.account} ({credentials.username})'
 
 
+BROWSER_AUTH_FORMS = (
+    'amazonauth.contrib.browser.playwright.PlaywrightAcicForm',
+    'amazonauth.contrib.browser.playwright.PlaywrightJSAuthForm',
+)
+
+
+def browser_auth_forms():
+    """Return the Playwright auth forms when the browser extra is installed.
+
+    Amazon answers a plain HTTP sign-in with a JavaScript challenge that only a
+    real browser can resolve. amazon-orders ships headless handlers for that
+    page but leaves them opt-in, so register them here when Playwright is
+    importable. Without the extra the challenge still fails with the library's
+    install hint.
+    """
+    try:
+        available = importlib.util.find_spec('playwright') is not None
+    except (ImportError, ValueError):
+        available = False
+    return list(BROWSER_AUTH_FORMS) if available else []
+
+
+def _amazon_config(account):
+    """Return the amazon-orders config for one account.
+
+    A configured ``auth_forms_classes`` (config file or AMAZON_AUTH_FORMS_CLASSES)
+    is left alone; otherwise the browser challenge forms are added.
+    """
+    config = AmazonSession.CONFIG_CLASS(data={'account': account})
+    forms = browser_auth_forms()
+    if forms and not getattr(config, 'auth_forms_classes', None):
+        config.update_config('auth_forms_classes', forms, save=False)
+        logging.info(
+            'Browser support is installed; JavaScript sign-in challenges will '
+            'be handled in a headless browser')
+    return config
+
+
 def _with_auth_retry(call, amazon_session, label, credentials):
     """Run a signed-in Amazon call, re-logging-in once when redirected."""
     try:
@@ -501,8 +540,7 @@ def _with_auth_retry(call, amazon_session, label, credentials):
 
 def _amazon_clients(credentials):
     """Sign in once and return (session, orders client, transactions client)."""
-    config = AmazonSession.CONFIG_CLASS(
-        data={'account': credentials.account})
+    config = _amazon_config(credentials.account)
     amazon_session = AmazonSession(
         credentials.username,
         credentials.password,

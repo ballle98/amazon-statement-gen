@@ -249,6 +249,12 @@ python -m pip install "amazon-orders[browser]"
 playwright install chromium
 ```
 
+When the extra is installed, `asgen.py` registers the library's Playwright
+challenge handlers itself, so Amazon's JavaScript sign-in challenge is resolved
+in a headless browser without any `auth_forms_classes` configuration. If you
+already set `auth_forms_classes` in `~/.config/amazonorders/config.yml`, that
+list is left alone.
+
 ### Windows PowerShell
 
 From the `amazon-statement-gen` repository directory:

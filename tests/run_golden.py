@@ -49,6 +49,10 @@ class FakeAmazonConfig:
         self.data = dict(data or {})
         self.account = self.data.get("account", "default")
 
+    def update_config(self, key, value, save=False):
+        self.data[key] = value
+        setattr(self, key, value)
+
 
 class FakeAmazonSession:
     CONFIG_CLASS = FakeAmazonConfig
@@ -735,6 +739,35 @@ def check_amazon_auth():
             missing = Path(tmp) / "missing.toml"
             expect_credential_error(lambda: asgen.normalize_credentials(
                 amazon_args(config=str(missing)), {}))
+
+        with patch.object(
+                asgen.importlib.util, "find_spec", lambda name: object()):
+            check(asgen.browser_auth_forms() == list(asgen.BROWSER_AUTH_FORMS),
+                  "browser forms when Playwright is installed")
+            with patch.object(asgen, "AmazonSession", FakeAmazonSession):
+                config = asgen._amazon_config("lee")
+            check(config.auth_forms_classes == list(asgen.BROWSER_AUTH_FORMS),
+                  "browser forms registered on the config")
+            check(config.data["account"] == "lee",
+                  "account name kept on the config")
+
+        with patch.object(
+                asgen.importlib.util, "find_spec", lambda name: None):
+            check(asgen.browser_auth_forms() == [],
+                  "no browser forms without Playwright")
+
+        class CustomConfig(FakeAmazonConfig):
+            def __init__(self, data=None):
+                super().__init__(data)
+                self.auth_forms_classes = ["custom.Form"]
+
+        with patch.object(
+                asgen.importlib.util, "find_spec", lambda name: object()), \
+                patch.object(FakeAmazonSession, "CONFIG_CLASS", CustomConfig), \
+                patch.object(asgen, "AmazonSession", FakeAmazonSession):
+            config = asgen._amazon_config("lee")
+        check(config.auth_forms_classes == ["custom.Form"],
+              "configured auth forms are left alone")
 
         reset_amazon_fakes()
         FakeAmazonOrders.responses = {
