@@ -23,6 +23,7 @@ https://chrome.google.com/webstore/detail/amazon-order-history-repo/mgkilgclilaj
 '''
 
 import argparse
+import calendar
 import datetime
 import logging
 import os
@@ -52,7 +53,11 @@ CREDENTIAL_ENV_RE = re.compile(
     r'^AMAZON_(USERNAME|PASSWORD|OTP_SECRET_KEY|ACCOUNT)(?:_(\d+))?$')
 
 
-class CredentialError(ValueError):
+class ConfigError(ValueError):
+    """Raised when the asgen TOML config is invalid."""
+
+
+class CredentialError(ConfigError):
     """Raised when Amazon credentials cannot be normalized."""
 
 
@@ -118,6 +123,100 @@ def default_config_path(environ=None):
     return os.path.join(base, 'asgen', 'config.toml')
 
 
+def config_path(args, environ=None):
+    """Return the config file selected by the CLI, environment, or default."""
+    environ = os.environ if environ is None else environ
+    return (getattr(args, 'config', None) or environ.get('ASGEN_CONFIG')
+            or default_config_path(environ))
+
+
+@dataclass(frozen=True)
+class GnuCashDefaults:
+    """GnuCash options read from the [gnucash] config table."""
+
+    book: str | None = None
+    account: str | None = None
+    start_date: str | None = None
+    end_date: str | None = None
+    output_dir: str | None = None
+
+
+GNUCASH_CONFIG_KEYS = (
+    'book', 'account', 'start_date', 'end_date', 'output_dir')
+
+
+def _config_string_value(section, path, key, expand=False):
+    """Return one validated string from the [gnucash] table."""
+    value = section.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(
+            f'{path}: [gnucash].{key} must be a non-empty string')
+    value = value.strip()
+    return os.path.expanduser(value) if expand else value
+
+
+def _config_date_value(section, path, key):
+    """Return one ISO date from the [gnucash] table."""
+    value = _config_string_value(section, path, key)
+    if value is None:
+        return None
+    try:
+        datetime.date.fromisoformat(value)
+    except ValueError:
+        raise ConfigError(
+            f'{path}: [gnucash].{key} must be YYYY-MM-DD') from None
+    return value
+
+
+def load_gnucash_config(path):
+    """Read and validate the optional [gnucash] config table."""
+    if not path or not os.path.exists(path):
+        return GnuCashDefaults()
+    try:
+        with open(path, 'rb') as handle:
+            data = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f'cannot read config {path}: {exc}') from None
+
+    section = data.get('gnucash')
+    if section is None:
+        return GnuCashDefaults()
+    if not isinstance(section, dict):
+        raise ConfigError(f'{path}: "gnucash" must be a table')
+
+    unknown = sorted(set(section) - set(GNUCASH_CONFIG_KEYS))
+    if unknown:
+        raise ConfigError(
+            f'{path}: unknown [gnucash] option(s): {", ".join(unknown)}')
+
+    return GnuCashDefaults(
+        book=_config_string_value(section, path, 'book', expand=True),
+        account=_config_string_value(section, path, 'account'),
+        start_date=_config_date_value(section, path, 'start_date'),
+        end_date=_config_date_value(section, path, 'end_date'),
+        output_dir=_config_string_value(
+            section, path, 'output_dir', expand=True),
+    )
+
+
+def apply_gnucash_defaults(args, defaults):
+    """Fill unset GnuCash CLI options from the [gnucash] config table."""
+    if not args.gnucash_book and defaults.book:
+        args.gnucash_book = defaults.book
+    if not args.gnucash_account and defaults.account:
+        args.gnucash_account = defaults.account
+    if not args.output_dir and defaults.output_dir:
+        args.output_dir = defaults.output_dir
+    if not args.start_date and defaults.start_date:
+        args.start_date = defaults.start_date
+    if not args.end_date and defaults.end_date:
+        args.end_date = defaults.end_date
+    if not args.gnucash_account:
+        args.gnucash_account = gnucash.ACCOUNT_NAME
+
+
 def _normalize_config_credentials(path):
     """Read [amazon.<name>] credential tables from a TOML config."""
     if not path or not os.path.exists(path):
@@ -128,7 +227,7 @@ def _normalize_config_credentials(path):
             data = tomllib.load(handle)
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise CredentialError(
-            f'cannot read Amazon config {path}: {exc}') from None
+            f'cannot read config {path}: {exc}') from None
 
     amazon = data.get('amazon') or {}
     if not isinstance(amazon, dict):
@@ -310,7 +409,7 @@ def normalize_credentials(args, environ=None):
         return _normalize_environment_credentials(legacy, indexed)
 
     explicit = getattr(args, 'config', None) or environ.get('ASGEN_CONFIG')
-    path = explicit or default_config_path(environ)
+    path = config_path(args, environ)
     credentials = _normalize_config_credentials(path)
     if explicit and not credentials and not os.path.exists(path):
         raise CredentialError(f'Amazon config not found: {path}')
@@ -320,6 +419,18 @@ def normalize_credentials(args, environ=None):
 AMAZON_LOOKBACK_DAYS = 30
 AMAZON_RECENT_DAYS = 30
 AMAZON_MONTHS_3_DAYS = 92
+
+
+def default_start_date(today=None):
+    """Return three calendar months before today, clamping short months."""
+    today = today or datetime.date.today()
+    month = today.month - 3
+    year = today.year
+    if month < 1:
+        month += 12
+        year -= 1
+    last_day = calendar.monthrange(year, month)[1]
+    return datetime.date(year, month, min(today.day, last_day))
 
 
 def order_window(date_range, today=None):
@@ -464,7 +575,7 @@ def fetch_orders(years, args, orders, order_items, date_range=None):
             "No orders report found and no Amazon credentials provided. "
             "Use --amazon-username/--amazon-password, set AMAZON_* "
             "environment variables, or add accounts to %s.",
-            default_config_path())
+            config_path(args))
         return True
 
     if args.year:
@@ -618,7 +729,7 @@ def enrich_book_window(args, start_date, end_date):
     if not credentials:
         sys.stderr.write(
             'Error - GnuCash book mode needs Amazon credentials; add accounts '
-            f'to {default_config_path()} or pass --amazon-username and '
+            f'to {config_path(args)} or pass --amazon-username and '
             '--amazon-password\n')
         return False
 
@@ -665,15 +776,15 @@ def main():
                              'when using multiple accounts)')
     parser.add_argument('--config', metavar='FILE',
                         default=None,
-                        help='TOML file with [amazon.<name>] credentials '
-                             '(default: %s; or set ASGEN_CONFIG)'
-                             % default_config_path())
+                        help='TOML file with [amazon.<name>] credentials and '
+                             '[gnucash] settings (default: %s; or set '
+                             'ASGEN_CONFIG)' % default_config_path())
     parser.add_argument('--year', '-y', type=int, default=None,
                         help='Year to fetch Amazon order history for '
                              '(default: derived from the statement dates)')
     parser.add_argument('--start-date', metavar='YYYY-MM-DD',
                         help='First GnuCash post date to enrich in book-only '
-                             'mode (required without a statement)')
+                             'mode (default: 3 months before today)')
     parser.add_argument('--end-date', metavar='YYYY-MM-DD',
                         help='Last GnuCash post date to enrich in book-only '
                              'mode (default: today)')
@@ -683,10 +794,12 @@ def main():
     parser.add_argument('--output-dir', metavar='DIR',
                         help='Write generated CSV, error, and report files here')
     parser.add_argument('--gnucash-book', metavar='FILE',
-                        help='Update descriptions in this GnuCash SQLite book')
-    parser.add_argument('--gnucash-account', default=gnucash.ACCOUNT_NAME,
+                        help='Update descriptions in this GnuCash SQLite book '
+                             '(default: [gnucash].book)')
+    parser.add_argument('--gnucash-account', default=None,
                         metavar='NAME',
-                        help='GnuCash account to search (default: %(default)s)')
+                        help='GnuCash account to search (default: %s, or '
+                             '[gnucash].account)' % gnucash.ACCOUNT_NAME)
     parser.add_argument('--dry-run', action='store_true',
                         help='With --gnucash-book, report changes without writing')
     parser.add_argument('--csv', action='store_true',
@@ -695,6 +808,22 @@ def main():
 
     args = parser.parse_args()
 
+    path = config_path(args)
+    explicit_config = args.config or os.environ.get('ASGEN_CONFIG')
+    try:
+        gnucash_defaults = load_gnucash_config(path)
+    except ConfigError as exc:
+        sys.stderr.write(f'Error - {exc}\n')
+        return 1
+    if explicit_config and not os.path.exists(path):
+        sys.stderr.write(f'Error - config not found: {path}\n')
+        return 1
+    apply_gnucash_defaults(args, gnucash_defaults)
+
+    if args.gnucash_book and not os.path.exists(args.gnucash_book):
+        sys.stderr.write(f'Error - GnuCash book not found: '
+                         f'{args.gnucash_book}\n')
+        return 1
     if args.dry_run and not args.gnucash_book:
         parser.error('--dry-run requires --gnucash-book')
     if (args.start_date or args.end_date) and not args.gnucash_book:
@@ -704,13 +833,11 @@ def main():
     if args.start_date or args.end_date:
         try:
             start_date = (datetime.date.fromisoformat(args.start_date)
-                          if args.start_date else None)
+                          if args.start_date else default_start_date())
             end_date = (datetime.date.fromisoformat(args.end_date)
                         if args.end_date else datetime.date.today())
         except ValueError:
             parser.error('--start-date and --end-date must be YYYY-MM-DD')
-        if start_date is None:
-            parser.error('--start-date is required with --end-date')
         if start_date > end_date:
             parser.error('--start-date must be on or before --end-date')
 
@@ -734,8 +861,8 @@ def main():
             parser.error('--year cannot be used with GnuCash book-only mode; '
                          'use --start-date and --end-date')
         if start_date is None:
-            parser.error('--start-date is required when --gnucash-book is used '
-                         'without a statement')
+            start_date = default_start_date()
+            end_date = datetime.date.today()
         if args.filenames:
             logging.warning(
                 'GnuCash book-only mode ignores file inputs: %s',

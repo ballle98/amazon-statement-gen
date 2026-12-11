@@ -32,7 +32,7 @@ Completed:
 4. Spike updating one existing GnuCash transaction description through SQLite.
 5. Enrich descriptions for all matched rows, with `--dry-run` and backup/rollback.
 6. Modernize Amazon auth (persisted sessions, per-account, explicit failure).
-7. Add a GnuCash-only mode: `--gnucash-book` plus required `--start-date` and optional `--end-date` (default today), with no statement or Chase CSV. Match Amazon-pattern transactions that lack an order ID through Amazon transaction history (one charge per shipment) and fetch only the requested window.
+7. Add a GnuCash-only mode: `--gnucash-book` with `--start-date` (default three months before today) and `--end-date` (default today), with no statement or Chase CSV. Match Amazon-pattern transactions that lack an order ID through Amazon transaction history (one charge per shipment) and fetch only the requested window.
 
 Planned:
 8. Decommission History Reporter CSV input, statement/Chase input, and the CSV output emitter once a clean GnuCash-only cycle is recorded.

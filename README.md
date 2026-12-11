@@ -104,13 +104,14 @@ options:
   --amazon-account NAME
                         Persisted Amazon session name (repeatable; required
                         when using multiple accounts)
-  --config FILE         TOML file with [amazon.<name>] credentials (default:
+  --config FILE         TOML file with [amazon.<name>] credentials and
+                        [gnucash] settings (default:
                         ~/.config/asgen/config.toml; or set ASGEN_CONFIG)
   --year, -y YEAR       Year to fetch Amazon order history for (default:
                         derived from the statement dates)
   --start-date YYYY-MM-DD
                         First GnuCash post date to enrich in book-only mode
-                        (required without a statement)
+                        (default: 3 months before today)
   --end-date YYYY-MM-DD
                         Last GnuCash post date to enrich in book-only mode
                         (default: today)
@@ -119,8 +120,10 @@ options:
                         pdftotext
   --output-dir DIR      Write generated CSV, error, and report files here
   --gnucash-book FILE   Update descriptions in this GnuCash SQLite book
+                        (default: [gnucash].book)
   --gnucash-account NAME
-                        GnuCash account to search (default: Prime Visa 9999)
+                        GnuCash account to search (default: Prime Visa 9999,
+                        or [gnucash].account)
   --dry-run             With --gnucash-book, report changes without writing
   --csv                 In GnuCash mode, also write legacy CSV output
 ```
@@ -181,6 +184,8 @@ python asgen.py statement.pdf chase.csv
 
 Do not mix CLI credentials with `AMAZON_*` credential variables in one run. If any requested account fails to sign in or fetch, the run exits nonzero without writing output. Cookie-jar locations and first-time sign-in are covered in [Persistent Amazon sessions](#persistent-amazon-sessions).
 
+## Configuration file
+
 To avoid exporting credentials on every run, put accounts in a TOML file. The
 default is `~/.config/asgen/config.toml` (`$XDG_CONFIG_HOME/asgen/config.toml`
 when that is set; `%APPDATA%\asgen\config.toml` on Windows); override it with
@@ -200,8 +205,26 @@ password = "secret2"
 otp_secret_key = "totp-secret"
 ```
 
+The same file can hold GnuCash defaults, so `python asgen.py` with no arguments
+runs book-only enrichment using the configured book and date range:
+
+```toml
+[gnucash]
+book = "/path/to/book.gnucash"
+account = "Prime Visa 9999"       # optional
+start_date = "2026-09-01"         # optional, defaults to 3 months back
+end_date = "2026-11-30"           # optional, defaults to today
+output_dir = "/path/to/output"    # optional
+```
+
+CLI options override the `[gnucash]` values; unspecified options fall back to the
+config. `book` and `output_dir` expand `~`. Relative paths resolve from the
+current directory, so use absolute paths in a global config. The credentials are
+still read from the config as described above. When `start_date` is missing, a
+book-only run covers the three months before today.
+
 The config file is read only when no CLI credentials and no `AMAZON_*`
-credential variables are set. The three sources are never combined.
+credential variables are set. The three credential sources are never combined.
 
 ## Persistent Amazon sessions
 
@@ -336,7 +359,9 @@ the offline golden-file test.
 
 Use `--gnucash-book FILE` to update the GnuCash `Description` field of existing
 transactions. The default account is `Prime Visa 9999`; override it with
-`--gnucash-account NAME`.
+`--gnucash-account NAME`. The book, account, output directory, and date range can
+also come from the `[gnucash]` config table, so `python asgen.py` runs with no
+arguments; see [Configuration file](#configuration-file).
 
 ```bash
 python asgen.py --gnucash-book /path/to/book.gnucash \
@@ -360,7 +385,10 @@ python asgen.py --gnucash-book /path/to/book.gnucash --dry-run \
 ## Book-only mode
 
 When the book already holds the charges, a statement and Chase CSV are optional.
-Pass a start date (and optionally an end date, which defaults to today):
+Pass a start date (and optionally an end date, which defaults to today), or set
+`book` in the `[gnucash]` config table and run `python asgen.py` with no
+arguments. Without a start date, only the three months before today are
+considered:
 
 ```bash
 python asgen.py --gnucash-book /path/to/book.gnucash \
@@ -380,8 +408,9 @@ order-level description.
 Nothing is guessed. A charge with no Amazon transaction, or with several
 transactions that resolve to different orders, is listed in the report and left
 unchanged. Already-enriched rows and rows outside the date range are never
-considered. `--start-date` is required in this mode; the command exits with an
-error instead of inferring a range.
+considered. `--start-date` defaults to three calendar months before today (short
+months are clamped to their last day), so pass it or set
+`[gnucash].start_date` to widen or shift the window.
 
 Each statement produces `<basename>-gnucash-description-updates.txt` in the output
 directory; book-only mode writes `<book-basename>-gnucash-description-updates.txt`
@@ -399,16 +428,17 @@ python tests/run_golden.py
 ```
 
 The harness first checks the `pdftotext` fallback, Amazon credential parsing
-(including the TOML config), fetch-window selection, session reuse, authentication
-retry, and failure handling with fake sessions. It then copies synthetic fixtures
+(including the TOML config), `[gnucash]` config defaults and no-argument startup,
+fetch-window selection, session reuse, authentication retry, and failure handling
+with fake sessions. It then copies synthetic fixtures
 to a scratch directory, runs the CLI with `--statement-text`, diffs the generated
 CSV against `tests/expected/`, and runs GnuCash mode against a synthetic SQLite
 book. It verifies that descriptions are updated, splits are untouched, a second
 run is a no-op, and an order ID breaks a post-date/amount tie. The book-only check
 matches fake Amazon transactions to unenriched charges, covers multi-shipment and
-ambiguous rows, confirms dry runs do not write, and rejects a missing
-`--start-date`. It needs no network, no Amazon credentials, and no real statement
-data. When `venv/` exists the harness re-executes under its interpreter so the
+ambiguous rows, confirms dry runs do not write, and applies the default
+three-month start date when `--start-date` is omitted. It needs no network, no
+Amazon credentials, and no real statement data. When `venv/` exists the harness re-executes under its interpreter so the
 installed dependencies are available.
 
 # Reference/Links

@@ -160,8 +160,20 @@ def ensure_venv():
               env)
 
 
-def run(command, workdir):
-    result = subprocess.run(command, cwd=workdir, capture_output=True, text=True)
+def test_env(workdir):
+    """Return an environment that ignores any real asgen config file."""
+    env = os.environ.copy()
+    env.pop("ASGEN_CONFIG", None)
+    config_home = Path(workdir) / "config-home"
+    config_home.mkdir(exist_ok=True)
+    env["XDG_CONFIG_HOME"] = str(config_home)
+    env["APPDATA"] = str(config_home)
+    return env
+
+
+def run(command, workdir, env=None):
+    result = subprocess.run(command, cwd=workdir, capture_output=True,
+                            text=True, env=env)
     if result.returncode != 0:
         sys.stderr.write(f"command failed: {' '.join(command)}\n")
         sys.stderr.write(result.stdout)
@@ -259,8 +271,9 @@ def check_gnucash(interpreter, workdir):
             "--gnucash-book", str(book)]
     inputs = [str(workdir / name) for name in INPUTS[1:]]
     report = workdir / REPORT
+    env = test_env(workdir)
 
-    if run(base + ["--dry-run"] + inputs, workdir) is None:
+    if run(base + ["--dry-run"] + inputs, workdir, env=env) is None:
         return 1
     if not report.is_file():
         sys.stderr.write(f"missing report: {REPORT}\n")
@@ -273,7 +286,7 @@ def check_gnucash(interpreter, workdir):
         sys.stderr.write("dry run changed the GnuCash book\n")
         return 1
 
-    if run(base + inputs, workdir) is None:
+    if run(base + inputs, workdir, env=env) is None:
         return 1
     first_line = report.read_text(encoding="utf-8").splitlines()[0]
     if first_line != "Updated 3 GnuCash transaction description(s)":
@@ -293,7 +306,7 @@ def check_gnucash(interpreter, workdir):
             sys.stderr.write("non-description transaction fields changed\n")
             return 1
 
-    if run(base + inputs, workdir) is None:
+    if run(base + inputs, workdir, env=env) is None:
         return 1
     first_line = report.read_text(encoding="utf-8").splitlines()[0]
     if first_line != "Updated 0 GnuCash transaction description(s)":
@@ -524,19 +537,28 @@ def check_gnucash_book_only():
             check(failed is None, "account failure did not abort enrichment")
 
             interpreter = sys.executable
-            missing = subprocess.run(
+            env = test_env(workdir)
+            recent_book = workdir / "recent-book.gnucash"
+            recent_day = datetime.date.today() - datetime.timedelta(days=5)
+            create_gnucash_book(recent_book, [
+                ("recent-1", f"{recent_day} 10:59:00", "AMZN*RECENT1", 4321),
+            ])
+            defaulted = subprocess.run(
                 [interpreter, str(ROOT / "asgen.py"),
-                 "--gnucash-book", str(book)],
-                capture_output=True, text=True)
-            check(missing.returncode != 0 and "start-date" in missing.stderr,
-                  "book-only mode accepted a missing --start-date")
+                 "--gnucash-book", str(recent_book)],
+                capture_output=True, text=True, env=env)
+            check(defaulted.returncode != 0 and
+                  "needs Amazon credentials" in defaulted.stderr,
+                  "default start date did not select the recent charge")
+            check("start-date" not in defaulted.stderr,
+                  f"default start date was rejected: {defaulted.stderr}")
 
             reversed_dates = subprocess.run(
                 [interpreter, str(ROOT / "asgen.py"),
                  "--gnucash-book", str(book),
                  "--start-date", "2026-11-01",
                  "--end-date", "2026-10-01"],
-                capture_output=True, text=True)
+                capture_output=True, text=True, env=env)
             check(reversed_dates.returncode != 0 and
                   "on or before" in reversed_dates.stderr,
                   "book-only mode accepted a reversed date range")
@@ -847,6 +869,163 @@ def check_amazon_auth():
     return 0
 
 
+def check_config():
+    """The [gnucash] table supplies defaults so asgen runs with no arguments."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        import asgen
+    except ImportError as exc:
+        sys.stderr.write(f"config checks skipped: {exc}\n")
+        return 0
+
+    def check(condition, message):
+        if not condition:
+            raise AssertionError(message)
+
+    def expect_config_error(call):
+        try:
+            call()
+        except asgen.ConfigError:
+            return
+        raise AssertionError("expected ConfigError")
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            config = workdir / "config.toml"
+            config.write_text(
+                "[gnucash]\n"
+                'book = "~/books/ledger.gnucash"\n'
+                'account = "Prime Visa 9999"\n'
+                'start_date = "2026-09-01"\n'
+                'end_date = "2026-11-30"\n'
+                'output_dir = "~/asgen-out"\n',
+                encoding="utf-8")
+            defaults = asgen.load_gnucash_config(config)
+            check(defaults.book == os.path.expanduser("~/books/ledger.gnucash"),
+                  "config book path")
+            check(defaults.account == "Prime Visa 9999", "config account")
+            check(defaults.start_date == "2026-09-01", "config start date")
+            check(defaults.end_date == "2026-11-30", "config end date")
+            check(defaults.output_dir == os.path.expanduser("~/asgen-out"),
+                  "config output directory")
+
+            args = SimpleNamespace(
+                gnucash_book=None, gnucash_account=None, output_dir=None,
+                start_date="2026-10-01", end_date=None)
+            asgen.apply_gnucash_defaults(args, defaults)
+            check(args.gnucash_book == defaults.book, "config book not applied")
+            check(args.gnucash_account == "Prime Visa 9999",
+                  "config account not applied")
+            check(args.output_dir == defaults.output_dir,
+                  "config output directory not applied")
+            check(args.start_date == "2026-10-01", "CLI start date overridden")
+            check(args.end_date == "2026-11-30",
+                  "config end date not applied")
+
+            args = SimpleNamespace(
+                gnucash_book=None, gnucash_account=None, output_dir=None,
+                start_date=None, end_date=None)
+            asgen.apply_gnucash_defaults(args, asgen.GnuCashDefaults())
+            check(args.gnucash_account == "Prime Visa 9999",
+                  "default GnuCash account")
+
+            check(asgen.default_start_date(datetime.date(2026, 12, 10)) ==
+                  datetime.date(2026, 9, 10), "three months before today")
+            check(asgen.default_start_date(datetime.date(2026, 5, 31)) ==
+                  datetime.date(2026, 2, 28), "short month clamp")
+            check(asgen.default_start_date(datetime.date(2024, 5, 31)) ==
+                  datetime.date(2024, 2, 29), "leap-day clamp")
+            check(asgen.default_start_date(datetime.date(2026, 1, 15)) ==
+                  datetime.date(2025, 10, 15), "year boundary")
+
+            config.write_text("[gnucash]\nbook = 42\n", encoding="utf-8")
+            expect_config_error(lambda: asgen.load_gnucash_config(config))
+            config.write_text(
+                '[gnucash]\nstart_date = "2026-13-01"\n', encoding="utf-8")
+            expect_config_error(lambda: asgen.load_gnucash_config(config))
+            config.write_text(
+                '[gnucash]\nbook_file = "ledger.gnucash"\n', encoding="utf-8")
+            expect_config_error(lambda: asgen.load_gnucash_config(config))
+
+            config.write_text(
+                "[gnucash]\n"
+                'book = "ledger.gnucash"\n'
+                "\n[amazon.lee]\n"
+                'username = "lee@example.com"\n'
+                'password = "secret"\n',
+                encoding="utf-8")
+            credentials = asgen.normalize_credentials(SimpleNamespace(
+                config=str(config),
+                amazon_username=[],
+                amazon_password=[],
+                amazon_otp_secret_key=[],
+                amazon_account=[],
+            ), {})
+            check([credential.account for credential in credentials] == ["lee"],
+                  "[gnucash] table disturbed credential parsing")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            book = workdir / BOOK
+            create_gnucash_book(book)
+            config = workdir / "asgen.toml"
+            config.write_text(
+                "[gnucash]\n"
+                f'book = "{book}"\n'
+                'start_date = "2026-01-01"\n'
+                'end_date = "2026-01-31"\n',
+                encoding="utf-8")
+            interpreter = (str(ROOT / "venv/Scripts/python.exe")
+                           if (ROOT / "venv/Scripts/python.exe").is_file()
+                           else sys.executable)
+            result = subprocess.run(
+                [interpreter, str(ROOT / "asgen.py"),
+                 "--config", str(config)],
+                cwd=workdir, capture_output=True, text=True,
+                env=test_env(workdir))
+            check(result.returncode != 0,
+                  "no-argument run should stop without credentials")
+            check("needs Amazon credentials" in result.stderr,
+                  f"no-argument run ignored [gnucash] book: {result.stderr}")
+            check("start-date" not in result.stderr,
+                  f"[gnucash].start_date was not used: {result.stderr}")
+
+            recent_book = workdir / "recent.gnucash"
+            recent_day = datetime.date.today() - datetime.timedelta(days=5)
+            create_gnucash_book(recent_book, [
+                ("recent-1", f"{recent_day} 10:59:00", "AMZN*RECENT1", 2222),
+            ])
+            config.write_text(
+                "[gnucash]\n" f'book = "{recent_book}"\n', encoding="utf-8")
+            result = subprocess.run(
+                [interpreter, str(ROOT / "asgen.py"),
+                 "--config", str(config)],
+                cwd=workdir, capture_output=True, text=True,
+                env=test_env(workdir))
+            check(result.returncode != 0 and
+                  "needs Amazon credentials" in result.stderr,
+                  "config book without start_date did not use the default "
+                  f"window: {result.stderr}")
+            check("start-date" not in result.stderr,
+                  f"default start date was rejected: {result.stderr}")
+
+            missing = workdir / "missing.toml"
+            result = subprocess.run(
+                [interpreter, str(ROOT / "asgen.py"),
+                 "--config", str(missing)],
+                cwd=workdir, capture_output=True, text=True,
+                env=test_env(workdir))
+            check(result.returncode != 0 and "config not found" in result.stderr,
+                  "missing --config file was accepted")
+    except AssertionError as exc:
+        sys.stderr.write(f"config check failed: {exc}\n")
+        return 1
+
+    print("config OK: [gnucash] defaults support no-argument runs")
+    return 0
+
+
 def check_pdftotext():
     """Verify the -table -> -layout fallback and PdfExtractionError paths."""
     sys.path.insert(0, str(ROOT))
@@ -937,6 +1116,10 @@ def main():
     if status != 0:
         return status
 
+    status = check_config()
+    if status != 0:
+        return status
+
     with tempfile.TemporaryDirectory() as tmp:
         workdir = Path(tmp)
         for name in INPUTS:
@@ -948,7 +1131,7 @@ def main():
         command = [interpreter, str(ROOT / "asgen.py"),
                    "--statement-text", str(workdir / STATEMENT)]
         command += [str(workdir / name) for name in INPUTS[1:]]
-        result = run(command, workdir)
+        result = run(command, workdir, env=test_env(workdir))
         if result is None:
             return 1
 
