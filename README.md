@@ -364,10 +364,13 @@ the offline golden-file test.
 # GnuCash description updates
 
 Use `--gnucash-book FILE` to update the GnuCash `Description` field of existing
-transactions. The default account is `Prime Visa 9999`; override it with
-`--gnucash-account NAME`. The book, account, output directory, and date range can
-also come from the `[gnucash]` config table, so `python asgen.py` runs with no
-arguments; see [Configuration file](#configuration-file).
+transactions. The default account is the placeholder `Prime Visa 9999`; replace
+it with the account name from your book using `--gnucash-account NAME`. A name
+that is not in the book fails with the closest matching account names, and `-v`
+also logs every account name in the book. The book, account, output directory,
+and date range can also come from the `[gnucash]` config table, so
+`python asgen.py` runs with no arguments; see
+[Configuration file](#configuration-file).
 
 ```bash
 python asgen.py --gnucash-book /path/to/book.gnucash \

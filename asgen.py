@@ -897,7 +897,11 @@ def main():
                 ' '.join(args.filenames))
         if args.csv:
             logging.warning('--csv has no effect in GnuCash book-only mode')
-        if not enrich_book_window(args, start_date, end_date):
+        try:
+            if not enrich_book_window(args, start_date, end_date):
+                return 1
+        except gnucash.GnuCashError as exc:
+            sys.stderr.write(f'Error - {exc}\n')
             return 1
         return 0
 
@@ -918,9 +922,13 @@ def main():
     locators, date_amounts = match.build_indexes(chase_transactions)
 
     if args.gnucash_book:
-        gnucash.enrich_statements(
-            statement_files, orders, order_items, locators, date_amounts,
-            args.gnucash_book, args.gnucash_account, args.dry_run)
+        try:
+            gnucash.enrich_statements(
+                statement_files, orders, order_items, locators, date_amounts,
+                args.gnucash_book, args.gnucash_account, args.dry_run)
+        except gnucash.GnuCashError as exc:
+            sys.stderr.write(f'Error - {exc}\n')
+            return 1
         if args.csv:
             emit.write_statements(
                 statement_files, orders, order_items, locators, date_amounts)

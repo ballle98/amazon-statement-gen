@@ -8,6 +8,7 @@ already imported from Chase.
 """
 
 import datetime
+import difflib
 import logging
 import os
 import re
@@ -28,6 +29,16 @@ AMAZON_DESCRIPTION_PATTERN = (
     r'^(AMZN|Amazon|Prime Video|AMAZON|Kindle|Audible)')
 ORDER_ID_PATTERN = re.compile(r'[A-Z0-9]{3}-\d{7}-\d{7}', re.IGNORECASE)
 LOCATOR_PATTERN = re.compile(r'\*([A-Z0-9]+)\b', re.IGNORECASE)
+
+
+class GnuCashError(ValueError):
+    """Raised when a GnuCash book cannot satisfy a request."""
+
+
+def _account_names(conn):
+    """Return the book's account names, sorted and deduplicated."""
+    rows = conn.execute('SELECT name FROM accounts ORDER BY name')
+    return list(dict.fromkeys(row[0] for row in rows))
 
 
 def _amazon_description(description):
@@ -70,12 +81,25 @@ def _format_cents(cents):
 
 
 def account_guid(conn, account_name=ACCOUNT_NAME):
-    """Return the GUID for a named GnuCash account."""
+    """Return the GUID for a named GnuCash account.
+
+    A miss lists close matches in the error and logs every account name at
+    INFO (-v and above) so a stale default or config value can be corrected.
+    """
     row = conn.execute(
         'SELECT guid FROM accounts WHERE name = ?', (account_name,)).fetchone()
-    if row is None:
-        raise ValueError(f'GnuCash account not found: {account_name}')
-    return row[0]
+    if row is not None:
+        return row[0]
+
+    names = _account_names(conn)
+    suggestions = difflib.get_close_matches(
+        account_name, names, n=5, cutoff=0.5)
+    message = f'GnuCash account not found: {account_name}'
+    if suggestions:
+        message += f" (did you mean: {', '.join(suggestions)}?)"
+    logging.info('GnuCash accounts in this book (%d):\n  %s',
+                 len(names), '\n  '.join(names) if names else '(none)')
+    raise GnuCashError(message)
 
 
 def build_index(conn, guid):

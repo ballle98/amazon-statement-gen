@@ -11,6 +11,7 @@ import csv
 import datetime
 import difflib
 import io
+import logging
 import os
 import shutil
 import sqlite3
@@ -1343,6 +1344,79 @@ def check_gnucash_duplicates():
     return 0
 
 
+def check_missing_account():
+    """A wrong GnuCash account reports close matches and logs the account list."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        import gnucash
+    except ImportError as exc:
+        sys.stderr.write(f"missing-account checks skipped: {exc}\n")
+        return 0
+
+    def check(condition, message):
+        if not condition:
+            raise AssertionError(message)
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            book = workdir / BOOK
+            create_gnucash_book(book)
+
+            records = []
+            handler = logging.Handler()
+            handler.emit = records.append
+            root = logging.getLogger()
+            previous = root.level
+            root.addHandler(handler)
+            root.setLevel(logging.INFO)
+            conn = sqlite3.connect(book)
+            try:
+                try:
+                    gnucash.account_guid(conn, "Prime Visa 1111")
+                except ValueError as exc:
+                    message = str(exc)
+                else:
+                    raise AssertionError("a missing account must raise")
+            finally:
+                conn.close()
+                root.removeHandler(handler)
+                root.setLevel(previous)
+
+            check("GnuCash account not found: Prime Visa 1111" in message,
+                  f"missing-account message: {message}")
+            check("did you mean: Prime Visa 9999" in message,
+                  f"close match missing from error: {message}")
+            logged = "\n".join(record.getMessage() for record in records)
+            check("Prime Visa 9999" in logged,
+                  f"account list was not logged at INFO: {logged}")
+
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "asgen.py"), "-v",
+                 "--gnucash-book", str(book),
+                 "--gnucash-account", "Prime Visa 1111",
+                 "--start-date", "2026-10-01",
+                 "--end-date", "2026-10-31",
+                 "--dry-run"],
+                cwd=workdir, capture_output=True, text=True,
+                env=test_env(workdir))
+            check(result.returncode != 0, "a missing account should fail the run")
+            check("Error - GnuCash account not found: Prime Visa 1111"
+                  in result.stderr, f"missing error message: {result.stderr}")
+            check("did you mean: Prime Visa 9999" in result.stderr,
+                  f"missing close match on stderr: {result.stderr}")
+            check("Prime Visa 9999" in result.stderr,
+                  f"account list missing at -v: {result.stderr}")
+            check("Traceback" not in result.stderr,
+                  f"missing account printed a traceback: {result.stderr}")
+    except AssertionError as exc:
+        sys.stderr.write(f"missing-account check failed: {exc}\n")
+        return 1
+
+    print("gnucash account OK: missing accounts list close matches at -v")
+    return 0
+
+
 def check_ambiguous_chase():
     """Duplicate Chase rows are reported in CSV and GnuCash modes."""
     def check(condition, message):
@@ -1584,8 +1658,8 @@ def main():
         return status
 
     for check in (check_inputs, check_matching, check_description,
-                  check_gnucash_duplicates, check_ambiguous_chase,
-                  check_book_multi_account):
+                  check_gnucash_duplicates, check_missing_account,
+                  check_ambiguous_chase, check_book_multi_account):
         status = check()
         if status != 0:
             return status
