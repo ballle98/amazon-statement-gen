@@ -15,8 +15,12 @@ fi
 
 source venv/bin/activate
 
-# Install PyInstaller if not already installed
-pip install pyinstaller
+if ! python3 -c "import PyInstaller" >/dev/null 2>&1; then
+    echo "Error - PyInstaller is not installed in venv." >&2
+    echo "Install the pinned build tools with:" >&2
+    echo "  python3 -m pip install -r requirements-build.txt" >&2
+    exit 1
+fi
 
 # Build the executable
 pyinstaller --onefile --name asgen asgen.py

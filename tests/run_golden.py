@@ -397,6 +397,7 @@ def check_gnucash_book_only():
         if not condition:
             raise AssertionError(message)
 
+    reset_amazon_fakes()
     account = "Prime Visa 9999"
     start = datetime.date(2026, 10, 1)
     end = datetime.date(2026, 10, 31)
@@ -1026,6 +1027,468 @@ def check_config():
     return 0
 
 
+def check_inputs():
+    """CSV classification, multiple Chase files, and missing statement headers."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        import parse
+    except ImportError as exc:
+        sys.stderr.write(f"input checks skipped: {exc}\n")
+        return 0
+
+    def check(condition, message):
+        if not condition:
+            raise AssertionError(message)
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            header = (
+                "Transaction Date,Post Date,Description,Category,Type,Amount\n")
+            chase_a = workdir / "chase-a.csv"
+            chase_a.write_text(
+                header
+                + "12/29/2025,12/30/2025,AMZN*AB12CD3,Shopping,Sale,-14.99\n",
+                encoding="utf-8")
+            chase_b = workdir / "chase-b.csv"
+            chase_b.write_text(
+                header
+                + "01/15/2026,01/16/2026,AMZN*XY98ZW7,Shopping,Sale,-7.51\n",
+                encoding="utf-8")
+
+            orders, order_items, has_orders, chase = parse.load_csvs(
+                [str(chase_a), str(chase_b)])
+            check(not has_orders, "Chase CSVs were classified as orders")
+            check(not orders and not order_items, "Chase CSVs leaked data")
+            check(len(chase) == 2,
+                  f"only {len(chase)} of two Chase rows were loaded")
+            check([row["Description"] for row in chase] ==
+                  ["AMZN*AB12CD3", "AMZN*XY98ZW7"],
+                  "both Chase CSVs did not contribute rows")
+
+            empty = workdir / "empty.csv"
+            empty.write_text("", encoding="utf-8")
+            incomplete = workdir / "incomplete.csv"
+            incomplete.write_text(
+                "Transaction Date,Post Date,Description\n"
+                "01/05/2026,01/05/2026,AMZN*AB12CD3\n",
+                encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                _, _, _, chase = parse.load_csvs(
+                    [str(empty), str(incomplete)])
+            errors = stderr.getvalue()
+            check("Empty CSV file" in errors,
+                  f"empty CSV was not reported: {errors}")
+            check("missing Amount" in errors,
+                  f"incomplete CSV header was not reported: {errors}")
+            check(chase == [], "malformed CSV rows were still loaded")
+
+            bad_statement = workdir / "bad-statement.txt"
+            bad_statement.write_text(
+                "   01/05  AMZN*AB12CD3  16.49\n"
+                "         Order Number 113-1234567-1234567\n",
+                encoding="utf-8")
+            try:
+                parse.parse_statement(
+                    bad_statement.read_text(encoding="utf-8"))
+            except parse.StatementParseError as exc:
+                check("opening/closing" in str(exc),
+                      f"unexpected parse error: {exc}")
+            else:
+                raise AssertionError(
+                    "missing opening/closing header was accepted")
+
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "asgen.py"),
+                 "--statement-text", str(bad_statement)],
+                capture_output=True, text=True, env=test_env(workdir))
+            check(result.returncode != 0 and
+                  "opening/closing" in result.stderr,
+                  f"main did not report the missing header: {result.stderr}")
+    except AssertionError as exc:
+        sys.stderr.write(f"input check failed: {exc}\n")
+        return 1
+
+    print("inputs OK: multiple Chase CSVs, malformed CSV, missing header")
+    return 0
+
+
+def check_matching():
+    """Duplicate Chase keys, card suffixes, and decimal conversions."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        import gnucash
+        import match
+        from decimal import Decimal
+    except ImportError as exc:
+        sys.stderr.write(f"matching checks skipped: {exc}\n")
+        return 0
+
+    def check(condition, message):
+        if not condition:
+            raise AssertionError(message)
+
+    def chase_row(date, description, amount):
+        return {
+            "Transaction Date": date,
+            "Post Date": date,
+            "Description": description,
+            "Amount": amount,
+        }
+
+    try:
+        rows = [
+            chase_row("01/05/2026", "Amazon Prime Video", "-16.49"),
+            chase_row("01/05/2026", "Amazon Prime Video", "-16.49"),
+        ]
+        locators, date_amounts = match.build_indexes(rows)
+        transact, problem = match.find_transaction(
+            {"locator": None, "transaction_date": "01/05/2026",
+             "withdrawal": "16.49"}, locators, date_amounts)
+        check(transact is None and problem and "ambiguous" in problem,
+              f"duplicate date+amount should be ambiguous: {problem}")
+
+        rows = [
+            chase_row("01/05/2026", "AMZN*AB12CD3", "-16.49"),
+            chase_row("01/05/2026", "AMZN*AB12CD3", "-16.49"),
+        ]
+        locators, date_amounts = match.build_indexes(rows)
+        transact, problem = match.find_transaction(
+            {"locator": "AB12CD3", "transaction_date": "01/05/2026",
+             "withdrawal": "16.49"}, locators, date_amounts)
+        check(transact is None and problem and "ambiguous" in problem,
+              f"duplicate locator should be ambiguous: {problem}")
+
+        rows = [chase_row("01/05/2026", "AMZN*AB12CD3", "-16.49")]
+        locators, date_amounts = match.build_indexes(rows)
+        transact, problem = match.find_transaction(
+            {"locator": "AB12CD3", "transaction_date": "01/05/2026",
+             "withdrawal": "16.49"}, locators, date_amounts)
+        check(transact is not None and problem is None,
+              f"unique Chase row did not match: {problem}")
+        check(rows[0]["Amount"] == "16.49",
+              f"Chase amount was not normalized: {rows[0]['Amount']}")
+
+        check(match._transaction_cents(
+            SimpleNamespace(grand_total=Decimal("22.695"))) == 2270,
+            "Amazon total used binary floating point")
+        check(gnucash._amount_cents("2.675") == 268,
+            "dollar string used binary floating point")
+        check(gnucash._split_cents(2269, 100) == 2269,
+            "GnuCash 100-denominator split")
+        check(gnucash._split_cents(1, 3) == 33,
+            "GnuCash non-100 denominator split")
+
+        target = {"guid": "book-x", "post_date": "2026-10-15", "cents": 2269}
+        transaction = FakeAmazonTransaction(
+            datetime.date(2026, 10, 15), -22.69, "111-0000001-0000001",
+            payment_method_last_4=None)
+        matches, errors = match.match_book_targets(
+            [target], [transaction], "9999")
+        check(matches == [], "transaction without a card suffix was matched")
+        check(len(errors) == 1 and "omitted payment card suffix" in errors[0],
+              f"missing-card diagnostic was not reported: {errors}")
+    except AssertionError as exc:
+        sys.stderr.write(f"matching check failed: {exc}\n")
+        return 1
+
+    print("matching OK: duplicates ambiguous, card suffix required, decimals")
+    return 0
+
+
+def check_description():
+    """Order titles are described once, with a sensible fallback."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        import emit
+    except ImportError as exc:
+        sys.stderr.write(f"description checks skipped: {exc}\n")
+        return 0
+
+    def check(condition, message):
+        if not condition:
+            raise AssertionError(message)
+
+    orders = {"113-1234567-1234567": {"items": "Widget, Gadget"}}
+    order_items = {
+        "113-1234567-1234567": [{
+            "Quantity": "1",
+            "Title": "Widget",
+            "Item Total": "$14.99",
+        }],
+    }
+    try:
+        check(emit.order_description(
+            "113-1234567-1234567", orders, order_items) ==
+            "Amazon Widget($14.99) 113-1234567-1234567",
+            "detailed items and aggregate titles were both used")
+        check(emit.order_description(
+            "113-1234567-1234567", orders, {}) ==
+            "Amazon Widget, Gadget 113-1234567-1234567",
+            "aggregate titles were not used as a fallback")
+        check(emit.order_description(
+            "113-1234567-1234567", {}, order_items) ==
+            "Amazon Widget($14.99) 113-1234567-1234567",
+            "item rows were not used without an aggregate row")
+        check(emit.order_description(
+            "113-1234567-1234567", {}, {}) ==
+            "Amazon 113-1234567-1234567",
+            "missing order data produced an unexpected description")
+        multi = {"113-1234567-1234567": [{
+            "Quantity": "2",
+            "Title": "Gadget",
+            "Item Total": "$7.51",
+        }]}
+        check(emit.order_description(
+            "113-1234567-1234567", {}, multi) ==
+            "Amazon 2x Gadget($7.51) 113-1234567-1234567",
+            "multi-quantity item description changed")
+    except AssertionError as exc:
+        sys.stderr.write(f"description check failed: {exc}\n")
+        return 1
+
+    print("description OK: item titles appear once with a fallback")
+    return 0
+
+
+def _statement_text(order_id, description="AMZN*AB12CD3", amount="16.49"):
+    return (
+        "Synthetic Chase Prime Visa statement - test fixture only.\n"
+        "Opening/Closing Date   12/28/25 - 01/27/26\n"
+        "\n"
+        f"    01/05  {description}  {amount}\n"
+        f"           Order Number {order_id}\n")
+
+
+def check_gnucash_duplicates():
+    """Duplicate statement rows collapse, conflicting rows are reported."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        import gnucash
+    except ImportError as exc:
+        sys.stderr.write(f"duplicate GnuCash checks skipped: {exc}\n")
+        return 0
+
+    def check(condition, message):
+        if not condition:
+            raise AssertionError(message)
+
+    account = "Prime Visa 9999"
+    order_a = "113-1234567-1234567"
+    order_b = "999-9999999-9999999"
+
+    def description(book):
+        conn = sqlite3.connect(book)
+        try:
+            return conn.execute(
+                "SELECT description FROM transactions WHERE guid = 'dup'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            rows = (("dup", "2026-01-05 10:59:00", "AMZN*AB12CD3", 1649),)
+
+            book = workdir / "duplicate.gnucash"
+            create_gnucash_book(book, rows)
+            first = workdir / "duplicate-one.txt"
+            second = workdir / "duplicate-two.txt"
+            first.write_text(_statement_text(order_a), encoding="utf-8")
+            second.write_text(_statement_text(order_a), encoding="utf-8")
+            gnucash.enrich_statements(
+                [(str(first), str(workdir / "duplicate-one")),
+                 (str(second), str(workdir / "duplicate-two"))],
+                {order_a: {"items": "Widget"}}, {}, {}, {}, str(book), account)
+
+            check(description(book) == f"Amazon Widget {order_a}",
+                  f"duplicate update produced {description(book)!r}")
+            first_report = (workdir / "duplicate-one-gnucash-"
+                            "description-updates.txt").read_text(encoding="utf-8")
+            second_report = (workdir / "duplicate-two-gnucash-"
+                             "description-updates.txt").read_text(encoding="utf-8")
+            check(first_report.startswith("Updated 1 "),
+                  f"duplicate first plan was not applied: {first_report}")
+            check(second_report.startswith("Updated 0 "),
+                  f"identical duplicate was applied twice: {second_report}")
+            check("Conflicting" not in second_report,
+                  "identical duplicate was reported as a conflict")
+
+            book = workdir / "conflict.gnucash"
+            create_gnucash_book(book, rows)
+            first.write_text(_statement_text(order_a), encoding="utf-8")
+            second.write_text(_statement_text(order_b), encoding="utf-8")
+            gnucash.enrich_statements(
+                [(str(first), str(workdir / "conflict-one")),
+                 (str(second), str(workdir / "conflict-two"))],
+                {order_a: {"items": "Widget"},
+                 order_b: {"items": "Gadget"}},
+                {}, {}, {}, str(book), account)
+
+            conflict_report = (workdir / "conflict-two-gnucash-"
+                               "description-updates.txt").read_text(
+                                   encoding="utf-8")
+            check("Conflicting updates planned" in conflict_report,
+                  f"conflicting duplicate was not reported: {conflict_report}")
+            check(description(book) == f"Amazon Widget {order_a}",
+                  f"conflicting update overwrote the first plan: "
+                  f"{description(book)!r}")
+    except AssertionError as exc:
+        sys.stderr.write(f"duplicate GnuCash check failed: {exc}\n")
+        return 1
+
+    print("gnucash duplicates OK: identical collapse, conflicts reported")
+    return 0
+
+
+def check_ambiguous_chase():
+    """Duplicate Chase rows are reported in CSV and GnuCash modes."""
+    def check(condition, message):
+        if not condition:
+            raise AssertionError(message)
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            statement = workdir / "ambiguous.txt"
+            statement.write_text(
+                "Opening/Closing Date   12/28/25 - 01/27/26\n"
+                "    01/05  Amazon Prime Video  16.49\n"
+                "           Order Number 113-1234567-1234567\n",
+                encoding="utf-8")
+            chase = workdir / "ambiguous-chase.csv"
+            chase.write_text(
+                "Transaction Date,Post Date,Description,Category,Type,Amount\n"
+                "01/05/2026,01/05/2026,Amazon Prime Video,"
+                "Shopping,Sale,-16.49\n"
+                "01/05/2026,01/05/2026,Amazon Prime Video,"
+                "Shopping,Sale,-16.49\n",
+                encoding="utf-8")
+            orders = workdir / "ambiguous-orders.csv"
+            orders.write_text(
+                "order id,payments,items\n"
+                "113-1234567-1234567,$16.49,Widget\n",
+                encoding="utf-8")
+            command = [
+                sys.executable, str(ROOT / "asgen.py"),
+                "--statement-text", str(statement),
+                str(chase), str(orders),
+            ]
+
+            result = subprocess.run(
+                command, cwd=workdir, capture_output=True, text=True,
+                env=test_env(workdir))
+            check(result.returncode == 0,
+                  f"CSV run failed: {result.stderr}")
+            check("ambiguous Chase transactions" in result.stderr,
+                  f"ambiguity was not reported on stderr: {result.stderr}")
+            error_file = workdir / "ambiguous-Prime Visa-error.txt"
+            check(error_file.is_file() and
+                  "Ambiguous transaction" in error_file.read_text(
+                      encoding="utf-8"),
+                  "ambiguity was not written to the error file")
+
+            book = workdir / "ambiguous.gnucash"
+            create_gnucash_book(book, (
+                ("ambiguous", "2026-01-05 10:59:00",
+                 "Amazon Prime Video", 1649),))
+            result = subprocess.run(
+                command + ["--gnucash-book", str(book)], cwd=workdir,
+                capture_output=True, text=True, env=test_env(workdir))
+            check(result.returncode == 0,
+                  f"GnuCash run failed: {result.stderr}")
+            check("ambiguous Chase transactions" in result.stderr,
+                  f"GnuCash ambiguity was not reported: {result.stderr}")
+            report = (workdir / "ambiguous-gnucash-description-updates.txt")
+            check(report.is_file() and
+                  "ambiguous Chase transactions" in report.read_text(
+                      encoding="utf-8"),
+                  "ambiguity was not written to the GnuCash report")
+            conn = sqlite3.connect(book)
+            try:
+                current = conn.execute(
+                    "SELECT description FROM transactions "
+                    "WHERE guid = 'ambiguous'").fetchone()[0]
+            finally:
+                conn.close()
+            check(current == "Amazon Prime Video",
+                  f"ambiguous row was updated to {current!r}")
+    except AssertionError as exc:
+        sys.stderr.write(f"ambiguous Chase check failed: {exc}\n")
+        return 1
+
+    print("ambiguous Chase OK: CSV and GnuCash report duplicates")
+    return 0
+
+
+def check_book_multi_account():
+    """One order number from two Amazon accounts aborts instead of guessing."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        import asgen
+        import gnucash
+    except ImportError as exc:
+        sys.stderr.write(f"multi-account book checks skipped: {exc}\n")
+        return 0
+
+    def check(condition, message):
+        if not condition:
+            raise AssertionError(message)
+
+    reset_amazon_fakes()
+    account_name = "Prime Visa 9999"
+    start = datetime.date(2026, 10, 1)
+    end = datetime.date(2026, 10, 31)
+    today = datetime.date(2026, 11, 5)
+    order_id = "111-0000001-0000001"
+    book_rows = (
+        ("ma-1", "2026-10-15 10:59:00", "AMZN*AA111", 2269),
+        ("ma-2", "2026-10-15 10:59:00", "AMZN*BB222", 2269),
+    )
+    credentials = [
+        asgen.AmazonCredentials(
+            username="one@example.com", password="secret",
+            otp_secret_key=None, account="one"),
+        asgen.AmazonCredentials(
+            username="two@example.com", password="secret",
+            otp_secret_key=None, account="two"),
+    ]
+    FakeAmazonOrders.order_responses = {
+        order_id: FakeAmazonOrder(
+            order_id, [FakeAmazonItem("Widget", 1, 20.00)]),
+    }
+
+    def fake_clients(credentials_item):
+        session = FakeAmazonSession()
+        transaction = FakeAmazonTransaction(
+            datetime.date(2026, 10, 15), -22.69, order_id)
+        return (session, FakeAmazonOrders(session),
+                FakeAmazonTransactions(session, [transaction]))
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp) / BOOK
+            create_gnucash_book(book, book_rows)
+            targets = gnucash.find_book_targets(
+                book, account_name, start, end)
+            check(len(targets) == 2, f"unexpected targets: {targets}")
+
+            with patch.object(asgen, "_amazon_clients", fake_clients):
+                result = asgen.fetch_book_matches(
+                    targets, credentials, start, end, account_name,
+                    today=today)
+            check(result is None,
+                  "the same order ID from two accounts was accepted")
+    except AssertionError as exc:
+        sys.stderr.write(f"multi-account book check failed: {exc}\n")
+        return 1
+
+    print("gnucash multi-account OK: cross-account order IDs abort")
+    return 0
+
+
 def check_pdftotext():
     """Verify the -table -> -layout fallback and PdfExtractionError paths."""
     sys.path.insert(0, str(ROOT))
@@ -1119,6 +1582,13 @@ def main():
     status = check_config()
     if status != 0:
         return status
+
+    for check in (check_inputs, check_matching, check_description,
+                  check_gnucash_duplicates, check_ambiguous_chase,
+                  check_book_multi_account):
+        status = check()
+        if status != 0:
+            return status
 
     with tempfile.TemporaryDirectory() as tmp:
         workdir = Path(tmp)

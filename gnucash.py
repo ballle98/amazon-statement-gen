@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 import emit
@@ -50,13 +51,22 @@ def _date_iso(mmddyyyy):
 
 
 def _amount_cents(amount):
-    """Convert a dollar string into integer cents for exact comparison."""
-    return int(round(float(amount) * 100))
+    """Convert a dollar string into integer cents without binary floats."""
+    value = Decimal(str(amount).strip())
+    return int((value * 100).quantize(
+        Decimal('1'), rounding=ROUND_HALF_UP))
 
 
 def _split_cents(value_num, value_denom):
     """Convert a GnuCash rational split value into integer cents."""
-    return int(round((value_num / value_denom) * 100))
+    value = Decimal(value_num) / Decimal(value_denom)
+    return int((value * 100).quantize(
+        Decimal('1'), rounding=ROUND_HALF_UP))
+
+
+def _format_cents(cents):
+    """Format integer cents as a dollar amount for diagnostics."""
+    return f'{Decimal(cents) / Decimal(100):.2f}'
 
 
 def account_guid(conn, account_name=ACCOUNT_NAME):
@@ -158,10 +168,11 @@ def find_book_targets(book_path, account_name=ACCOUNT_NAME, start_date=None,
         conn.close()
 
 
-def _candidate_rows(index, record, transact):
+def _candidate_rows(index, record, transact, chase_problem=None):
     """Return (candidate, match_method) for one statement record."""
     order_ids, locators, date_amounts = index
     amount = _amount_cents(record['withdrawal'])
+    amount_text = _format_cents(amount)
     locator = record.get('locator')
     order_id = record.get('order_number')
 
@@ -186,13 +197,16 @@ def _candidate_rows(index, record, transact):
         rows = [row for row in date_amounts.get((post_date, amount), [])
                 if _amazon_description(row['description'])]
         if len(rows) == 1:
-            return rows[0], f'post date {post_date} + amount {amount / 100:.2f}'
+            return rows[0], f'post date {post_date} + amount {amount_text}'
         if len(rows) > 1:
             return None, (f'ambiguous post date {post_date} + amount '
-                          f'{amount / 100:.2f} ({len(rows)} matches)')
+                          f'{amount_text} ({len(rows)} matches)')
 
-    reason = f'locator {locator} and amount {amount / 100:.2f}' if locator else \
-        f'amount {amount / 100:.2f}'
+    if chase_problem:
+        return None, chase_problem
+
+    reason = (f'locator {locator} and amount {amount_text}' if locator
+              else f'amount {amount_text}')
     return None, f'no GnuCash transaction matched {reason}'
 
 
@@ -361,6 +375,7 @@ def enrich_statements(statement_files, orders, order_items, locators,
     try:
         guid = account_guid(conn, account_name)
         index = build_index(conn, guid)
+        planned_updates = {}
         if not dry_run:
             conn.execute('BEGIN IMMEDIATE')
 
@@ -372,8 +387,10 @@ def enrich_statements(statement_files, orders, order_items, locators,
             plans = []
             errors = []
             for record in parse.parse_statement(content):
-                transact = match.find_transaction(record, locators, date_amounts)
-                candidate, detail = _candidate_rows(index, record, transact)
+                transact, chase_problem = match.find_transaction(
+                    record, locators, date_amounts)
+                candidate, detail = _candidate_rows(
+                    index, record, transact, chase_problem)
                 if candidate is None:
                     message = (f'No GnuCash match: order {record["order_number"]}, '
                                f'{detail}')
@@ -384,22 +401,33 @@ def enrich_statements(statement_files, orders, order_items, locators,
 
                 description = build_description(
                     record, transact, orders, order_items)[:DESCRIPTION_COLUMN_LIMIT]
+                tx_guid = candidate['guid']
                 current = candidate['description']
+                prior = planned_updates.get(tx_guid)
+                if prior is not None:
+                    if prior == description:
+                        continue
+                    message = (f'Conflicting updates planned for {tx_guid}: '
+                               f'{prior!r} and {description!r}')
+                    logging.warning(message)
+                    sys.stderr.write(f'Error - {message}\n')
+                    errors.append(message)
+                    continue
+
                 if current == description:
                     action = 'unchanged'
                 elif _generic_description(current):
                     action = 'update'
-                    plans.append((action, candidate['guid'], description, detail))
                 else:
-                    message = (f'Description conflict: {candidate["guid"]} currently '
+                    message = (f'Description conflict: {tx_guid} currently '
                                f'{current!r}; refusing to overwrite')
                     logging.warning(message)
                     sys.stderr.write(f'Error - {message}\n')
                     errors.append(message)
                     continue
 
-                if action == 'unchanged':
-                    plans.append((action, candidate['guid'], description, detail))
+                planned_updates[tx_guid] = description
+                plans.append((action, tx_guid, description, detail))
 
             _write_report(base_name, plans, errors, dry_run)
 

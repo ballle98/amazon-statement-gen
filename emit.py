@@ -16,13 +16,15 @@ ACCOUNT = 'Prime Visa'
 def order_description(order_id, orders, order_items):
     """Build the GnuCash description for one Amazon order."""
     description = 'Amazon'
-    for item in order_items.get(order_id, []):
-        # A quantity > 1 can span multiple shipments; the item total is then
-        # the sum of those charges.
-        quantity = f"{item['Quantity']}x " if int(item['Quantity']) > 1 else ''
-        description += f" {quantity}{item['Title']}({item['Item Total']})"
-
-    if order_id in orders:
+    items = order_items.get(order_id, [])
+    if items:
+        for item in items:
+            # A quantity > 1 can span multiple shipments; the item total is
+            # then the sum of those charges.
+            quantity = (f"{item['Quantity']}x "
+                        if int(item['Quantity']) > 1 else '')
+            description += f" {quantity}{item['Title']}({item['Item Total']})"
+    elif order_id in orders:
         description += f" {orders[order_id]['items']}"
     return description + f" {order_id}"
 
@@ -44,7 +46,7 @@ def build_row(record, transact, orders, order_items):
         row['Post Date'] = transact['Post Date']
         row['Notes'] += f" {transact['Transaction Date']}"
 
-    for item in order_items[order_id]:
+    for item in order_items.get(order_id, []):
         row['Notes'] += f" {item['Category']}"
     return row
 
@@ -70,14 +72,20 @@ def write_statements(statement_files, orders, order_items, locators, date_amount
             return error_file
 
         for record in parse.parse_statement(content):
-            transact = match.find_transaction(record, locators, date_amounts)
+            transact, problem = match.find_transaction(
+                record, locators, date_amounts)
             date_amount = f"{record['transaction_date']} {record['withdrawal']}"
             order_id = record['order_number']
 
             if not transact:
-                sys.stderr.write(f"Error - transaction missing {date_amount}\n")
                 error = get_error_file()
-                error.write(f"Missing transaction: {date_amount}\n")
+                if problem:
+                    sys.stderr.write(f"Error - {problem}\n")
+                    error.write(f"Ambiguous transaction: {problem}\n")
+                else:
+                    sys.stderr.write(
+                        f"Error - transaction missing {date_amount}\n")
+                    error.write(f"Missing transaction: {date_amount}\n")
                 error.write(f"  Order ID: {order_id}\n")
                 error.write(f"  Description: {record['description']}\n")
                 for item in order_items.get(order_id, []):

@@ -525,11 +525,26 @@ def _get_orders(amazon_orders, amazon_session, spec, credentials):
         _spec_label(spec), credentials)
 
 
-def _merge_order(order, orders, order_items, order_id=None):
-    """Merge a fetched Amazon order into the description lookup tables."""
+def _merge_order(order, orders, order_items, order_id=None, account=None):
+    """Merge a fetched Amazon order into the description lookup tables.
+
+    Returns False when the same order number arrives from a different Amazon
+    account. The caller must then abort instead of mixing account data.
+    """
     order_id = order_id or order.order_number
+    existing = orders.get(order_id)
+    if existing is not None:
+        existing_account = existing.get('account')
+        if (account is not None and existing_account is not None
+                and existing_account != account):
+            logging.error(
+                'Amazon order %s was returned under accounts %s and %s; '
+                'refusing to merge them', order_id, existing_account, account)
+            return False
+        return True
+
     item_titles = [item.title for item in order.items if item.title]
-    orders[order_id] = {'items': ', '.join(item_titles)}
+    orders[order_id] = {'items': ', '.join(item_titles), 'account': account}
     for item in order.items:
         order_items[order_id].append({
             'order id': order_id,
@@ -538,6 +553,7 @@ def _merge_order(order, orders, order_items, order_id=None):
             'Item Total': f'${item.price:.2f}' if item.price else '$0.00',
             'Category': '',
         })
+    return True
 
 
 def _transaction_in_window(transaction, window):
@@ -627,7 +643,9 @@ def fetch_orders(years, args, orders, order_items, date_range=None):
                 len(fetched_orders), _credentials_label(credentials_item),
                 _spec_label(spec), len(kept_orders))
             for order in kept_orders:
-                _merge_order(order, orders, order_items)
+                if not _merge_order(order, orders, order_items,
+                                    account=credentials_item.account):
+                    failed = True
 
     return not failed
 
@@ -686,13 +704,21 @@ def fetch_book_matches(targets, credentials, start_date, end_date,
     clients = {id(source[0]): source[1:] for source in sources}
     orders = defaultdict(dict)
     order_items = defaultdict(list)
-    fetched_orders = set()
+    fetched_orders = {}
     for found in matches:
         order_id = found['order_number']
-        if order_id in fetched_orders:
-            continue
         amazon_session, amazon_orders, credentials_item = \
             clients[id(found['transaction'])]
+        account = credentials_item.account
+        previous = fetched_orders.get(order_id)
+        if previous is not None:
+            if previous != account:
+                logging.error(
+                    'Amazon order %s matched transactions from accounts %s '
+                    'and %s; refusing to guess which account owns it',
+                    order_id, previous, account)
+                return None
+            continue
         try:
             order = _with_auth_retry(
                 lambda: amazon_orders.get_order(order_id), amazon_session,
@@ -702,8 +728,10 @@ def fetch_book_matches(targets, credentials, start_date, end_date,
                 'Amazon order fetch failed for order %s via %s: %s',
                 order_id, _credentials_label(credentials_item), exc)
             return None
-        _merge_order(order, orders, order_items, order_id=order_id)
-        fetched_orders.add(order_id)
+        if not _merge_order(order, orders, order_items, order_id=order_id,
+                            account=account):
+            return None
+        fetched_orders[order_id] = account
 
     return matches, orders, order_items, errors
 
@@ -876,7 +904,11 @@ def main():
     orders, order_items, has_orders_report, chase_transactions = parse.load_csvs(
         args.filenames)
     years = parse.statement_years(statement_files)
-    date_range = parse.statement_date_range(statement_files)
+    try:
+        date_range = parse.statement_date_range(statement_files)
+    except parse.StatementParseError as exc:
+        sys.stderr.write(f'Error - {exc}\n')
+        return 1
 
     if not has_orders_report:
         if not fetch_orders(

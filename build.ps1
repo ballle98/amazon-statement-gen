@@ -12,8 +12,11 @@ if (-not (Test-Path "venv")) {
 
 & venv\Scripts\activate
 
-# Install PyInstaller if not already installed
-py -m pip install pyinstaller
+py -m PyInstaller --version > $null 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "PyInstaller is not installed in venv. Install the pinned build tools with: py -m pip install -r requirements-build.txt"
+    exit 1
+}
 
 # Build the executable
 py -m PyInstaller --onefile --name asgen asgen.py

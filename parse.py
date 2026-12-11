@@ -25,6 +25,20 @@ class PdfExtractionError(RuntimeError):
     """Raised when pdftotext cannot convert a statement PDF."""
 
 
+class StatementParseError(RuntimeError):
+    """Raised when statement text is missing required structure."""
+
+
+ORDERS_REQUIRED = ('order id', 'items')
+ITEMS_REQUIRED = ('order id', 'Title', 'Quantity', 'Item Total', 'Category')
+CHASE_REQUIRED = ('Transaction Date', 'Post Date', 'Description', 'Amount')
+
+
+def _missing_columns(headers, required):
+    """Return the required column names absent from a CSV header."""
+    return [name for name in required if name not in headers]
+
+
 def _extract_pdf_text(filename, text_path=None):
     """Convert a PDF to text and return the text path.
 
@@ -128,25 +142,46 @@ def load_csvs(filenames):
                 continue
             with open(filename, 'r', encoding="utf-8-sig") as fd:
                 file_buff = fd.read()
-                reader = csv.DictReader(file_buff.splitlines())
-                headers = reader.fieldnames
-                if 'payments' in headers:  # History Reporter plugin orders
-                    logging.info("file %s contains History Reporter orders", filename)
-                    has_orders_report = True
-                    for order in reader:
-                        orders[order['order id']] = order
-                elif 'item url' in headers:  # History Reporter plugin items
-                    logging.info("file %s contains History Reporter items", filename)
-                    has_orders_report = True
-                    for item in reader:
-                        order_items[item['order id']].append(item)
-                elif 'Post Date' in headers:  # Chase transactions .csv
-                    logging.info("file %s contains credit card Transaction and Post Dates",
-                                 filename)
-                    chase_transactions = list(reader)
-                else:
+            reader = csv.DictReader(file_buff.splitlines())
+            headers = reader.fieldnames or []
+            if not headers:
+                sys.stderr.write(f"Error - Empty CSV file {filename}\n")
+                continue
+            if 'payments' in headers:  # History Reporter plugin orders
+                missing = _missing_columns(headers, ORDERS_REQUIRED)
+                if missing:
                     sys.stderr.write(
-                        "Error - Invalid csv file " + filename + ".  Not items or shipments\n")
+                        f"Error - Invalid csv file {filename}: missing "
+                        f"{', '.join(missing)}\n")
+                    continue
+                logging.info("file %s contains History Reporter orders", filename)
+                has_orders_report = True
+                for order in reader:
+                    orders[order['order id']] = order
+            elif 'item url' in headers:  # History Reporter plugin items
+                missing = _missing_columns(headers, ITEMS_REQUIRED)
+                if missing:
+                    sys.stderr.write(
+                        f"Error - Invalid csv file {filename}: missing "
+                        f"{', '.join(missing)}\n")
+                    continue
+                logging.info("file %s contains History Reporter items", filename)
+                has_orders_report = True
+                for item in reader:
+                    order_items[item['order id']].append(item)
+            elif 'Post Date' in headers:  # Chase transactions .csv
+                missing = _missing_columns(headers, CHASE_REQUIRED)
+                if missing:
+                    sys.stderr.write(
+                        f"Error - Invalid csv file {filename}: missing "
+                        f"{', '.join(missing)}\n")
+                    continue
+                logging.info("file %s contains credit card Transaction and Post Dates",
+                             filename)
+                chase_transactions.extend(reader)
+            else:
+                sys.stderr.write(
+                    "Error - Invalid csv file " + filename + ".  Not items or shipments\n")
     return orders, order_items, has_orders_report, chase_transactions
 
 
@@ -174,12 +209,14 @@ def parse_statement(content):
     and locator keys. Field construction for output is the emitter's job.
     """
     orig_file_buff = content.replace('`', '')
-    match = re.search(OPENING_CLOSING_PATTERN, orig_file_buff, re.M)
-    if match:
-        open_month = match[1]
-        open_year = match[2]
-        close_year = match[3]
-        logging.debug("Opening/Closing %s %s %s", open_month, open_year, close_year)
+    header_match = re.search(OPENING_CLOSING_PATTERN, orig_file_buff, re.M)
+    if header_match is None:
+        raise StatementParseError(
+            "statement opening/closing date was not found")
+    open_month = header_match[1]
+    open_year = header_match[2]
+    close_year = header_match[3]
+    logging.debug("Opening/Closing %s %s %s", open_month, open_year, close_year)
 
     # Get rid of page breaks and other lines that carry no order data.
     file_buff = "\n".join(

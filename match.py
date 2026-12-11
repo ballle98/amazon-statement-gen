@@ -7,48 +7,73 @@ import logging
 import re
 
 from collections import defaultdict
+from decimal import Decimal, ROUND_HALF_UP
 
 AMAZON_TRANSACTION_PATTERN = r'^(AMZN|Amazon|Prime Video|AMAZON|Audible).*'
 BOOK_DATE_TOLERANCE_DAYS = 2
 AMAZON_CARD_PATTERN = re.compile(r'(\d{4})\s*$')
 
 
+def _chase_amount(amount):
+    """Negate a Chase CSV amount and normalize it without binary floats."""
+    value = Decimal(str(amount).strip())
+    return str((-value).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+
+
 def build_indexes(chase_transactions):
-    """Build the locator and date+amount lookup tables from Chase transactions."""
-    locators = defaultdict()
-    date_amounts = defaultdict()
+    """Build the locator and date+amount lookup tables from Chase transactions.
+
+    Each key maps to a list so duplicate Chase rows stay visible; consumers
+    must treat multiple candidates as ambiguous instead of silently choosing.
+    """
+    locators = defaultdict(list)
+    date_amounts = defaultdict(list)
     for transact in chase_transactions:
         if not re.search(AMAZON_TRANSACTION_PATTERN, transact['Description']):
             continue
         locator_match = re.search(
             rf'{AMAZON_TRANSACTION_PATTERN}\*(\w+)', transact['Description'])
-        transact['Amount'] = str(-float(transact['Amount']))
+        transact['Amount'] = _chase_amount(transact['Amount'])
         if locator_match:
             amzn_locator = locator_match.group(2)
             logging.info("amznLocator %s %s %s %s %s", amzn_locator,
                          transact['Transaction Date'], transact['Post Date'],
                          transact['Description'], transact['Amount'])
-            locators[amzn_locator] = transact
+            locators[amzn_locator].append(transact)
         else:
             logging.info("date amount %s %s %s",
                          f"{transact['Transaction Date']} {transact['Amount']}",
                          transact['Post Date'], transact['Description'])
             date_amount = f"{transact['Transaction Date']} {transact['Amount']}"
-            date_amounts[date_amount] = transact
+            date_amounts[date_amount].append(transact)
     return locators, date_amounts
 
 
 def find_transaction(record, locators, date_amounts):
-    """Return the Chase transaction for a record, locator first.
+    """Return (transaction, problem) for a record, locator first.
 
-    A record with a locator but no matching transaction is not retried by
-    date and amount, matching the original CLI behavior.
+    The problem string is set when more than one Chase row shares the lookup
+    key; callers must report the ambiguity instead of choosing one. A missing
+    match returns (None, None). A record with a locator but no matching
+    transaction is not retried by date and amount, matching the original CLI
+    behavior.
     """
     if record['locator']:
-        logging.info("amznLocator %s", record['locator'])
-        return locators.get(record['locator'])
-    date_amount = f"{record['transaction_date']} {record['withdrawal']}"
-    return date_amounts.get(date_amount)
+        key = record['locator']
+        logging.info("amznLocator %s", key)
+        candidates = locators.get(key, [])
+        label = f'locator {key}'
+    else:
+        date_amount = f"{record['transaction_date']} {record['withdrawal']}"
+        candidates = date_amounts.get(date_amount, [])
+        label = f'transaction {date_amount}'
+
+    if len(candidates) == 1:
+        return candidates[0], None
+    if len(candidates) > 1:
+        return None, (f'ambiguous Chase transactions for {label} '
+                      f'({len(candidates)} matches)')
+    return None, None
 
 
 def card_last4(account_name):
@@ -64,27 +89,42 @@ def _transaction_date(transaction):
     return completed
 
 
+def _cents(amount):
+    """Convert a dollar amount into integer cents without binary floats."""
+    value = Decimal(str(amount).strip())
+    return int((value.copy_abs() * 100).quantize(
+        Decimal('1'), rounding=ROUND_HALF_UP))
+
+
 def _transaction_cents(transaction):
     total = getattr(transaction, 'grand_total', None)
     if total is None:
         return None
-    return int(round(abs(float(total)) * 100))
+    return _cents(total)
 
 
-def _usable_transaction(transaction, card_last4_value):
-    """Return True when an Amazon charge can match the account's card."""
+def _transaction_rejection(transaction, card_last4_value):
+    """Return why an Amazon charge cannot be used, or None when usable."""
     if getattr(transaction, 'is_refund', False):
-        return False
+        return 'refund'
     if not getattr(transaction, 'order_number', None):
-        return False
+        return 'missing order number'
     if _transaction_date(transaction) is None:
-        return False
+        return 'missing completed date'
     if _transaction_cents(transaction) is None:
-        return False
+        return 'missing total'
     last4 = getattr(transaction, 'payment_method_last_4', None)
-    if card_last4_value and last4 and str(last4) != str(card_last4_value):
-        return False
-    return True
+    if card_last4_value:
+        if last4 is None or not str(last4).strip():
+            return 'missing card suffix'
+        if str(last4) != str(card_last4_value):
+            return 'different card suffix'
+    return None
+
+
+def _format_cents(cents):
+    """Format integer cents as a dollar amount for diagnostics."""
+    return f'{Decimal(cents) / Decimal(100):.2f}'
 
 
 def match_book_targets(targets, transactions, card_last4_value=None):
@@ -99,8 +139,16 @@ def match_book_targets(targets, transactions, card_last4_value=None):
     and detail. Errors are human-readable strings.
     """
     index = defaultdict(list)
+    missing_card = defaultdict(list)
     for transaction in transactions:
-        if not _usable_transaction(transaction, card_last4_value):
+        reason = _transaction_rejection(transaction, card_last4_value)
+        if reason == 'missing card suffix':
+            key = (_transaction_date(transaction),
+                   _transaction_cents(transaction))
+            if key[0] is not None and key[1] is not None:
+                missing_card[key].append(transaction)
+            continue
+        if reason is not None:
             continue
         key = (_transaction_date(transaction), _transaction_cents(transaction))
         index[key].append(transaction)
@@ -112,6 +160,7 @@ def match_book_targets(targets, transactions, card_last4_value=None):
         post_date = datetime.date.fromisoformat(target['post_date'])
         cents = target['cents']
         candidates = []
+        missing_card_candidates = []
         for offset in range(0, BOOK_DATE_TOLERANCE_DAYS + 1):
             days = ([post_date] if offset == 0
                     else [post_date - datetime.timedelta(days=offset),
@@ -120,14 +169,25 @@ def match_book_targets(targets, transactions, card_last4_value=None):
                 candidates.extend(
                     transaction for transaction in index.get((day, cents), [])
                     if id(transaction) not in used)
+                missing_card_candidates.extend(
+                    missing_card.get((day, cents), []))
             if candidates:
                 break
 
-        amount = f'{cents / 100:.2f}'
+        amount = _format_cents(cents)
         if not candidates:
-            errors.append(
-                f'No Amazon transaction matched charge {post_date} '
-                f'{amount} (GnuCash {target["guid"]})')
+            if missing_card_candidates:
+                orders = ', '.join(sorted({
+                    transaction.order_number
+                    for transaction in missing_card_candidates}))
+                errors.append(
+                    f'Amazon transaction {orders} omitted payment card '
+                    f'suffix; refusing to match charge {post_date} {amount} '
+                    f'(GnuCash {target["guid"]})')
+            else:
+                errors.append(
+                    f'No Amazon transaction matched charge {post_date} '
+                    f'{amount} (GnuCash {target["guid"]})')
             continue
 
         order_numbers = {transaction.order_number

@@ -56,7 +56,13 @@ works on some distributions but is not recommended, because it can break the sys
 
 # Standalone Executable (No Installation Required)
 
-For easy distribution, you can build a standalone executable that includes all dependencies:
+For easy distribution, you can build a standalone executable that includes all dependencies. Install the pinned build tools once inside the virtual environment:
+
+```
+python3 -m pip install -r requirements-build.txt
+```
+
+On Windows use `py -m pip install -r requirements-build.txt`. The build scripts check for PyInstaller and stop with an actionable error instead of changing the environment themselves.
 
 ## Windows
 
