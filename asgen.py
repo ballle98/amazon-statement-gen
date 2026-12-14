@@ -491,6 +491,7 @@ def _credentials_label(credentials):
 BROWSER_AUTH_FORMS = (
     'amazonauth.contrib.browser.playwright.PlaywrightAcicForm',
     'amazonauth.contrib.browser.playwright.PlaywrightJSAuthForm',
+    'amazonauth.contrib.browser.playwright.PlaywrightManualWafForm',
 )
 
 
@@ -499,9 +500,9 @@ def browser_auth_forms():
 
     Amazon answers a plain HTTP sign-in with a JavaScript challenge that only a
     real browser can resolve. amazon-orders ships headless handlers for that
-    page but leaves them opt-in, so register them here when Playwright is
-    importable. Without the extra the challenge still fails with the library's
-    install hint.
+    page, plus a visible-window fallback for challenges a person has to solve,
+    but leaves them opt-in. Register them here when Playwright is importable;
+    without the extra the challenge still fails with the library's install hint.
     """
     try:
         available = importlib.util.find_spec('playwright') is not None
@@ -522,7 +523,7 @@ def _amazon_config(account):
         config.update_config('auth_forms_classes', forms, save=False)
         logging.info(
             'Browser support is installed; JavaScript sign-in challenges will '
-            'be handled in a headless browser')
+            'be handled in a browser')
     return config
 
 
@@ -538,6 +539,32 @@ def _with_auth_retry(call, amazon_session, label, credentials):
         return call()
 
 
+def _interactive():
+    """Return True when a person can complete a browser sign-in here."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _browser_login(amazon_session, credentials):
+    """Open a visible browser window so a person can sign in, then persist it."""
+    try:
+        from amazonauth.contrib.browser.playwright import PlaywrightBrowserLogin
+    except ImportError:
+        return False
+
+    logging.warning(
+        'Opening a browser window to sign in to %s; finish the sign-in there',
+        _credentials_label(credentials))
+    try:
+        PlaywrightBrowserLogin(amazon_session).login()
+    except AmazonOrdersError as exc:
+        logging.error('Browser sign-in failed for %s: %s',
+                      _credentials_label(credentials), exc)
+        return False
+    logging.info('Browser sign-in succeeded for %s',
+                 _credentials_label(credentials))
+    return True
+
+
 def _amazon_clients(credentials):
     """Sign in once and return (session, orders client, transactions client)."""
     config = _amazon_config(credentials.account)
@@ -547,7 +574,12 @@ def _amazon_clients(credentials):
         config=config,
         otp_secret_key=credentials.otp_secret_key,
     )
-    amazon_session.login()
+    try:
+        amazon_session.login()
+    except AmazonOrdersError:
+        if not _interactive() or not _browser_login(
+                amazon_session, credentials):
+            raise
     return (amazon_session, AmazonOrders(amazon_session),
             AmazonTransactions(amazon_session))
 

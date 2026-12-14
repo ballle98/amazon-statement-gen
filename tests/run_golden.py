@@ -881,6 +881,42 @@ def check_amazon_auth():
         check(orders == {}, "login failure order merge")
 
         reset_amazon_fakes()
+        FakeAmazonSession.login_error = AmazonOrdersError("challenge")
+        logins = []
+        with patch.object(asgen, "AmazonSession", FakeAmazonSession), \
+                patch.object(asgen, "AmazonOrders", FakeAmazonOrders), \
+                patch.object(asgen, "AmazonTransactions",
+                             FakeAmazonTransactions), \
+                patch.object(asgen, "_interactive", lambda: True), \
+                patch.object(asgen, "_browser_login",
+                             lambda session, credentials: logins.append(
+                                 credentials.account) or True):
+            session, _, _ = asgen._amazon_clients(asgen.AmazonCredentials(
+                "user@example.com", "secret", None, "lee"))
+        check(logins == ["lee"], "browser sign-in after a sign-in failure")
+        check(session.login_count == 1, "browser sign-in keeps one login")
+
+        reset_amazon_fakes()
+        FakeAmazonSession.login_error = AmazonOrdersError("challenge")
+        logins = []
+        with patch.object(asgen, "AmazonSession", FakeAmazonSession), \
+                patch.object(asgen, "AmazonOrders", FakeAmazonOrders), \
+                patch.object(asgen, "AmazonTransactions",
+                             FakeAmazonTransactions), \
+                patch.object(asgen, "_interactive", lambda: False), \
+                patch.object(asgen, "_browser_login",
+                             lambda session, credentials: logins.append(
+                                 credentials.account) or True):
+            try:
+                asgen._amazon_clients(asgen.AmazonCredentials(
+                    "user@example.com", "secret", None, "lee"))
+            except AmazonOrdersError:
+                pass
+            else:
+                raise AssertionError("non-interactive sign-in must fail")
+        check(logins == [], "no browser sign-in without a terminal")
+
+        reset_amazon_fakes()
         FakeAmazonOrders.errors = {2026: [AmazonOrdersError("fetch failed")]}
         result, orders, _ = run_fetch(
             amazon_args(amazon_username=["user@example.com"],

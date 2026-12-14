@@ -17,5 +17,10 @@ source venv/bin/activate
 echo "Installing dependencies..."
 pip install -r requirements.txt
 
+echo "Installing the Chromium browser for Amazon sign-in challenges..."
+if ! python -m playwright install chromium; then
+    echo "Warning - could not download Chromium; Amazon sign-in challenges may fail." >&2
+fi
+
 echo "Installation complete!"
 echo "To use: source venv/bin/activate then python3 asgen.py [options]"

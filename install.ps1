@@ -15,5 +15,11 @@ Write-Host "Activating virtual environment..."
 Write-Host "Installing dependencies..."
 py -m pip install -r requirements.txt
 
+Write-Host "Installing the Chromium browser for Amazon sign-in challenges..."
+python -m playwright install chromium
+if ($LASTEXITCODE -ne 0) {
+    Write-Warning "Could not download Chromium; Amazon sign-in challenges may fail."
+}
+
 Write-Host "Installation complete!"
 Write-Host "To use: venv\Scripts\activate then py asgen.py [options]"

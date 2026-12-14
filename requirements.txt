@@ -1,2 +1,5 @@
 # asgen requires Python 3.12+.
-amazon-orders>=6.0,<7
+# The [browser] extra installs Playwright, which resolves Amazon's JavaScript
+# sign-in challenge in a browser (headless, or a visible window when a person
+# has to finish the sign-in).
+amazon-orders[browser]>=6.0,<7

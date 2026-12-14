@@ -12,7 +12,7 @@ When an orders report CSV is not available, the tool can fetch order history dir
 
 - Python 3.12 or newer
 - `pdftotext` from [Xpdf](https://www.xpdfreader.com/download.html) or Poppler on `PATH` (`sudo apt install poppler-utils` on Debian/Ubuntu; Poppler 26+ is supported through the `-layout` fallback). Only statement/PDF mode needs it; book-only mode does not.
-- Optional: the `amazon-orders[browser]` extra (Playwright) for the interactive `login --browser` sign-in, plus its browser binary (`playwright install chromium`).
+- Playwright with a browser binary (`playwright install chromium`), installed through the `amazon-orders[browser]` extra. It resolves Amazon's JavaScript sign-in challenge in a browser; when a challenge needs a person, `asgen.py` opens a visible browser window automatically.
 
 # Installation
 
@@ -32,6 +32,7 @@ Or install manually:
 py -m venv venv
 venv\Scripts\activate
 py -m pip install -r requirements.txt
+python -m playwright install chromium
 ```
 
 ## Linux
@@ -49,6 +50,7 @@ Or install manually:
 python3 -m venv venv
 source venv/bin/activate
 python3 -m pip install -r requirements.txt
+python -m playwright install chromium
 ```
 
 Installing outside a virtual environment with `pip install --break-system-packages -r requirements.txt`
@@ -241,19 +243,21 @@ platform, which is `%USERPROFILE%\.config\amazonorders\` on Windows:
 - Default account: `~/.config/amazonorders/cookies.json`
 - Named account: `~/.config/amazonorders/accounts/<name>/cookies.json`
 
-Before signing in, activate the project's virtual environment and install the
-optional browser support. Playwright also needs a browser binary:
+The install scripts install Playwright (through the `amazon-orders[browser]`
+extra) and its Chromium binary. If you installed manually, fetch the browser
+once:
 
 ```bash
-python -m pip install "amazon-orders[browser]"
-playwright install chromium
+python -m playwright install chromium
 ```
 
-When the extra is installed, `asgen.py` registers the library's Playwright
-challenge handlers itself, so Amazon's JavaScript sign-in challenge is resolved
-in a headless browser without any `auth_forms_classes` configuration. If you
-already set `auth_forms_classes` in `~/.config/amazonorders/config.yml`, that
-list is left alone.
+`asgen.py` registers the library's Playwright challenge handlers itself, so
+Amazon's JavaScript sign-in challenge is resolved in a headless browser without
+any `auth_forms_classes` configuration. If the challenge needs a person, or the
+sign-in fails outright, an interactive run opens a visible browser window and
+continues once you finish signing in there. If you already set
+`auth_forms_classes` in `~/.config/amazonorders/config.yml`, that list is left
+alone.
 
 ### Windows PowerShell
 
@@ -265,8 +269,7 @@ py -3 -m venv venv
 
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-python -m pip install "amazon-orders[browser]"
-playwright install chromium
+python -m playwright install chromium
 ```
 
 If PowerShell reports that script execution is disabled, allow activation for
@@ -323,8 +326,7 @@ venv\Scripts\activate.bat
 
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-python -m pip install "amazon-orders[browser]"
-playwright install chromium
+python -m playwright install chromium
 
 amazon-orders --account lee --username lee@example.com login --browser
 amazon-orders --account lee check-session --verify
@@ -340,8 +342,7 @@ source venv/bin/activate
 
 python3 -m pip install --upgrade pip
 python3 -m pip install -r requirements.txt
-python3 -m pip install "amazon-orders[browser]"
-playwright install chromium
+python -m playwright install chromium
 ```
 
 Sign in and verify the saved session:
