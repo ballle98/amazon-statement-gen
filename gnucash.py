@@ -172,12 +172,15 @@ def find_targets(conn, guid, start_date, end_date):
         post_date = str(row[2] or '')[:10]
         if not post_date or post_date < start or post_date > end:
             continue
+        cents = abs(_split_cents(row[3], row[4]))
         targets.append({
             'guid': row[0],
             'description': description,
             'post_date': post_date,
-            'cents': abs(_split_cents(row[3], row[4])),
+            'cents': cents,
         })
+        logging.info('Unenriched GnuCash charge %s %s: %r (guid %s)',
+                     post_date, _format_cents(cents), description, row[0])
     return targets
 
 

@@ -1259,6 +1259,36 @@ def check_matching():
         check(matches == [], "transaction without a card suffix was matched")
         check(len(errors) == 1 and "omitted payment card suffix" in errors[0],
               f"missing-card diagnostic was not reported: {errors}")
+
+        label = match.describe_transaction(FakeAmazonTransaction(
+            datetime.date(2026, 10, 15), -22.69,
+            "111-0000001-0000001", "9999"))
+        check("2026-10-15" in label and "22.69" in label and
+              "9999" in label and "order 111-0000001-0000001" in label,
+              f"transaction label: {label}")
+
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        root = logging.getLogger()
+        previous = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        try:
+            match.match_book_targets(
+                [{"guid": "book-y", "post_date": "2026-10-15",
+                  "cents": 2269}],
+                [FakeAmazonTransaction(
+                    datetime.date(2026, 10, 15), -22.69,
+                    "111-0000002-0000002", "1234")], "9999")
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(previous)
+        logged = "\n".join(record.getMessage() for record in records)
+        check("different card suffix" in logged,
+              f"card suffix rejection was not logged: {logged}")
+        check("Amazon transactions considered: 1" in logged,
+              f"transaction summary was not logged: {logged}")
     except AssertionError as exc:
         sys.stderr.write(f"matching check failed: {exc}\n")
         return 1

@@ -428,6 +428,12 @@ considered. `--start-date` defaults to three calendar months before today (short
 months are clamped to their last day), so pass it or set
 `[gnucash].start_date` to widen or shift the window.
 
+Run with `-v` to log every unenriched charge and the card suffix taken from the
+account name, and with `-vv` to also log every fetched Amazon transaction with
+its date, amount, payment method, and order number, plus why each was skipped
+(refund, missing order number, missing/different card suffix, no date or amount
+match).
+
 Each statement produces `<basename>-gnucash-description-updates.txt` in the output
 directory; book-only mode writes `<book-basename>-gnucash-description-updates.txt`
 beside the book (or in `--output-dir`). The report lists updates, unchanged

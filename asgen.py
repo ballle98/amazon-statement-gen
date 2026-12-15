@@ -758,6 +758,9 @@ def fetch_book_matches(targets, credentials, start_date, end_date,
         logging.info(
             'Fetched %d Amazon transactions for %s (%d inside the window)',
             len(fetched), _credentials_label(credentials_item), len(kept))
+        for transaction in kept:
+            logging.debug('Amazon transaction %s',
+                          match.describe_transaction(transaction))
         sources.extend(
             (transaction, amazon_session, amazon_orders, credentials_item)
             for transaction in kept)
@@ -765,9 +768,13 @@ def fetch_book_matches(targets, credentials, start_date, end_date,
     if failed:
         return None
 
+    suffix = match.card_last4(account_name)
+    logging.info('Matching GnuCash charges against Amazon transactions for '
+                 'card suffix %s', suffix or '(any)')
     matches, errors = match.match_book_targets(
-        targets, [source[0] for source in sources],
-        match.card_last4(account_name))
+        targets, [source[0] for source in sources], suffix)
+    for message in errors:
+        logging.info('GnuCash match: %s', message)
     logging.info('%d of %d GnuCash charge(s) matched to Amazon orders',
                  len(matches), len(targets))
 

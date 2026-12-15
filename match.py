@@ -127,6 +127,24 @@ def _format_cents(cents):
     return f'{Decimal(cents) / Decimal(100):.2f}'
 
 
+def describe_transaction(transaction):
+    """Format an Amazon transaction for diagnostics."""
+    date = _transaction_date(transaction)
+    cents = _transaction_cents(transaction)
+    amount = _format_cents(cents) if cents is not None else 'unknown amount'
+    payment = getattr(transaction, 'payment_method', None)
+    if not payment:
+        last4 = getattr(transaction, 'payment_method_last_4', None)
+        payment = f'card {last4}' if last4 else 'card none'
+    order_number = getattr(transaction, 'order_number', None)
+    label = (f'{date or "unknown date"} {amount}, payment {payment}, '
+             f'order {order_number or "none"}')
+    seller = getattr(transaction, 'seller', None)
+    if seller:
+        label += f', seller {seller}'
+    return label
+
+
 def match_book_targets(targets, transactions, card_last4_value=None):
     """Match GnuCash Amazon charges to Amazon transaction history.
 
@@ -140,8 +158,13 @@ def match_book_targets(targets, transactions, card_last4_value=None):
     """
     index = defaultdict(list)
     missing_card = defaultdict(list)
+    rejected = defaultdict(int)
     for transaction in transactions:
         reason = _transaction_rejection(transaction, card_last4_value)
+        if reason is not None:
+            rejected[reason] += 1
+            logging.debug('Ignoring Amazon transaction (%s): %s',
+                          describe_transaction(transaction), reason)
         if reason == 'missing card suffix':
             key = (_transaction_date(transaction),
                    _transaction_cents(transaction))
@@ -152,6 +175,15 @@ def match_book_targets(targets, transactions, card_last4_value=None):
             continue
         key = (_transaction_date(transaction), _transaction_cents(transaction))
         index[key].append(transaction)
+
+    if transactions:
+        summary = ', '.join(f'{reason}: {count}'
+                            for reason, count in sorted(rejected.items()))
+        logging.debug(
+            'Amazon transactions considered: %d; card suffix %s; ignored: %s',
+            len(transactions), card_last4_value or 'any', summary or 'none')
+    else:
+        logging.debug('No Amazon transactions were available to match against')
 
     matches = []
     errors = []
@@ -175,11 +207,19 @@ def match_book_targets(targets, transactions, card_last4_value=None):
                 break
 
         amount = _format_cents(cents)
+        logging.debug('GnuCash charge %s %s (guid %s): %d candidate(s)',
+                      post_date, amount, target['guid'], len(candidates))
         if not candidates:
             if missing_card_candidates:
                 orders = ', '.join(sorted({
                     transaction.order_number
                     for transaction in missing_card_candidates}))
+                logging.debug(
+                    'Charge %s %s matched %d transaction(s) by date and '
+                    'amount, but they carry no card suffix: %s',
+                    post_date, amount, len(missing_card_candidates),
+                    ', '.join(describe_transaction(transaction)
+                              for transaction in missing_card_candidates))
                 errors.append(
                     f'Amazon transaction {orders} omitted payment card '
                     f'suffix; refusing to match charge {post_date} {amount} '
@@ -205,6 +245,8 @@ def match_book_targets(targets, transactions, card_last4_value=None):
         detail = f'{_transaction_date(transaction)} + {amount}'
         if offset_days:
             detail += f' ({offset_days:+d}d)'
+        logging.debug('Matched GnuCash charge %s %s to Amazon transaction (%s)',
+                      post_date, amount, describe_transaction(transaction))
         matches.append({
             'guid': target['guid'],
             'order_number': transaction.order_number,
