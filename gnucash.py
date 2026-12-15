@@ -146,8 +146,10 @@ def build_index(conn, guid):
 def find_targets(conn, guid, start_date, end_date):
     """Return Amazon charges that still need an order description.
 
-    A target is an Amazon-pattern transaction inside [start_date, end_date]
-    whose description does not already contain an order ID. Transactions
+    A target is an Amazon-pattern *charge* inside [start_date, end_date] whose
+    description does not already contain an order ID. Credit-card registers
+    record a charge as a negative split, so positive splits (payments and
+    refunds) are skipped: they have no Amazon order to describe. Transactions
     outside the range and already-enriched transactions are never touched.
     """
     start = start_date.isoformat()
@@ -172,15 +174,21 @@ def find_targets(conn, guid, start_date, end_date):
         post_date = str(row[2] or '')[:10]
         if not post_date or post_date < start or post_date > end:
             continue
-        cents = abs(_split_cents(row[3], row[4]))
+        cents = _split_cents(row[3], row[4])
+        if cents >= 0:
+            logging.info(
+                'Skipping GnuCash credit %s %s: %r (a payment or refund has '
+                'no Amazon order)', post_date, _format_cents(abs(cents)),
+                description)
+            continue
         targets.append({
             'guid': row[0],
             'description': description,
             'post_date': post_date,
-            'cents': cents,
+            'cents': abs(cents),
         })
         logging.info('Unenriched GnuCash charge %s %s: %r (guid %s)',
-                     post_date, _format_cents(cents), description, row[0])
+                     post_date, _format_cents(abs(cents)), description, row[0])
     return targets
 
 

@@ -145,6 +145,15 @@ def describe_transaction(transaction):
     return label
 
 
+def _target_label(target, post_date, amount):
+    """Describe a book charge for match diagnostics."""
+    label = f'charge {post_date} {amount}'
+    description = target.get('description')
+    if description:
+        label += f' ({description!r})'
+    return label
+
+
 def match_book_targets(targets, transactions, card_last4_value=None):
     """Match GnuCash Amazon charges to Amazon transaction history.
 
@@ -207,6 +216,7 @@ def match_book_targets(targets, transactions, card_last4_value=None):
                 break
 
         amount = _format_cents(cents)
+        label = _target_label(target, post_date, amount)
         logging.debug('GnuCash charge %s %s (guid %s): %d candidate(s)',
                       post_date, amount, target['guid'], len(candidates))
         if not candidates:
@@ -222,20 +232,24 @@ def match_book_targets(targets, transactions, card_last4_value=None):
                               for transaction in missing_card_candidates))
                 errors.append(
                     f'Amazon transaction {orders} omitted payment card '
-                    f'suffix; refusing to match charge {post_date} {amount} '
+                    f'suffix; refusing to match {label} '
                     f'(GnuCash {target["guid"]})')
             else:
                 errors.append(
-                    f'No Amazon transaction matched charge {post_date} '
-                    f'{amount} (GnuCash {target["guid"]})')
+                    f'No Amazon transaction matched {label} '
+                    f'(GnuCash {target["guid"]})')
             continue
 
         order_numbers = {transaction.order_number
                          for transaction in candidates}
         if len(order_numbers) > 1:
+            details = '; '.join(describe_transaction(transaction)
+                                for transaction in candidates)
+            logging.debug(
+                '%s matched %d Amazon transactions with different orders: %s',
+                label, len(candidates), details)
             errors.append(
-                f'Ambiguous Amazon transactions for charge {post_date} '
-                f'{amount}: {", ".join(sorted(order_numbers))} '
+                f'Ambiguous Amazon transactions for {label}: {details} '
                 f'(GnuCash {target["guid"]})')
             continue
 

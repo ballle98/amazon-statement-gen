@@ -759,7 +759,8 @@ def fetch_book_matches(targets, credentials, start_date, end_date,
             'Fetched %d Amazon transactions for %s (%d inside the window)',
             len(fetched), _credentials_label(credentials_item), len(kept))
         for transaction in kept:
-            logging.debug('Amazon transaction %s',
+            logging.debug('Amazon transaction [%s] %s',
+                          _credentials_label(credentials_item),
                           match.describe_transaction(transaction))
         sources.extend(
             (transaction, amazon_session, amazon_orders, credentials_item)

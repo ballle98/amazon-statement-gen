@@ -417,6 +417,7 @@ def check_gnucash_book_only():
          "Amazon Already 111-1111111-1111111", 1234),
         ("book-f", "2026-08-01 10:59:00", "AMZN*OLDXX1", 777),
         ("book-g", "2026-10-27 10:59:00", "Grocery Store", 333),
+        ("book-h", "2026-10-28 10:59:00", "Amazon.com", -81765),
     )
 
     def transactions():
@@ -474,6 +475,11 @@ def check_gnucash_book_only():
             check(set(orders) == {"111-0000001-0000001",
                                   "111-0000002-0000002"},
                   f"unexpected fetched orders: {set(orders)}")
+            ambiguous = [error for error in errors if "Ambiguous" in error]
+            check(len(ambiguous) == 1 and "'AMZN*AMBX1'" in ambiguous[0] and
+                  "111-0000003-0000003" in ambiguous[0] and
+                  "111-0000004-0000004" in ambiguous[0],
+                  f"ambiguous diagnostic lacks its candidates: {errors}")
             check(FakeAmazonTransactions.instances[0].calls == [(65, None)],
                   "transaction history day window")
             check(FakeAmazonOrders.instances[0].order_calls ==
