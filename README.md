@@ -404,7 +404,8 @@ When the book already holds the charges, a statement and Chase CSV are optional.
 Pass a start date (and optionally an end date, which defaults to today), or set
 `book` in the `[gnucash]` config table and run `python asgen.py` with no
 arguments. Without a start date, only the three months before today are
-considered:
+considered. If neither a statement nor a GnuCash book is supplied, asgen exits
+with an error before contacting Amazon:
 
 ```bash
 python asgen.py --gnucash-book /path/to/book.gnucash \

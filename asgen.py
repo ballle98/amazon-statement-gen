@@ -983,6 +983,12 @@ def main():
             return 1
         return 0
 
+    if not statement_files:
+        sys.stderr.write(
+            'Error - no statement files were found; pass a statement PDF or '
+            '--statement-text, or set [gnucash].book for book-only mode\n')
+        return 1
+
     orders, order_items, has_orders_report, chase_transactions = parse.load_csvs(
         args.filenames)
     years = parse.statement_years(statement_files)

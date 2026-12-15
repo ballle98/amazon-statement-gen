@@ -1095,6 +1095,22 @@ def check_config():
                 env=test_env(workdir))
             check(result.returncode != 0 and "config not found" in result.stderr,
                   "missing --config file was accepted")
+
+            empty_config = workdir / "amazon-only.toml"
+            empty_config.write_text(
+                "[amazon.test]\nusername = \"user@example.com\"\n",
+                encoding="utf-8")
+            result = subprocess.run(
+                [interpreter, str(ROOT / "asgen.py"),
+                 "--config", str(empty_config)],
+                cwd=workdir, capture_output=True, text=True,
+                env=test_env(workdir))
+            check(result.returncode != 0 and
+                  "no statement files were found" in result.stderr,
+                  "no-input run did not stop before Amazon: "
+                  f"{result.stderr}")
+            check("Fetching orders" not in result.stderr,
+                  "no-input run contacted Amazon")
     except AssertionError as exc:
         sys.stderr.write(f"config check failed: {exc}\n")
         return 1
